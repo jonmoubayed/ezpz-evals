@@ -262,7 +262,7 @@ def run(
     run_obj = Run(
         run_id=uuid.uuid4().hex[:12],
         dataset_ref=exp.dataset,
-        task_ref=exp.task,
+        task_ref=f"{task.name}@{task.version}",
         pipelines=exp.pipelines,
         scorers=exp.scorers,
         options=options,

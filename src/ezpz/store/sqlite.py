@@ -155,17 +155,33 @@ class SqliteStore:
 
     # ---- tasks ----
     def save_task(self, task: Task) -> None:
+        new_spec = json.dumps(task.model_dump(mode="json"))
         conn = self.connect()
         try:
+            existing = conn.execute(
+                "SELECT spec_json FROM tasks WHERE name=? AND version=?",
+                (task.name, task.version),
+            ).fetchone()
+            if existing is not None:
+                # Compare canonically (parse both as dicts to avoid whitespace differences)
+                stored_dict = json.loads(existing["spec_json"])
+                new_dict = json.loads(new_spec)
+                if stored_dict != new_dict:
+                    raise ValueError(
+                        f"task {task.name}@{task.version} already pinned with different "
+                        "content — bump the task version"
+                    )
+                # Identical content — idempotent no-op
+                return
             conn.execute(
-                "INSERT OR REPLACE INTO tasks (name, version, type, schema_hash, spec_json) "
+                "INSERT INTO tasks (name, version, type, schema_hash, spec_json) "
                 "VALUES (?,?,?,?,?)",
                 (
                     task.name,
                     task.version,
                     task.type.value,
                     task.schema_hash(),
-                    json.dumps(task.model_dump(mode="json")),
+                    new_spec,
                 ),
             )
             conn.commit()

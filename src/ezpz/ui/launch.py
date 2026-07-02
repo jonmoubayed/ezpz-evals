@@ -14,13 +14,16 @@ from __future__ import annotations
 import platform
 import threading
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Optional
 
 from ezpz.adapters.registry import get_adapter
 from ezpz.config.experiment import resolve_dataset, resolve_task
 from ezpz.core.result import ResultStatus
-from ezpz.core.run import Run, RunStatus
+from ezpz.core.run import PipelineConfig, Run, RunStatus
+from ezpz.core.task import Task
 from ezpz.engine.aggregate import pipeline_summary
 from ezpz.engine.cache import RawResponseCache
 from ezpz.engine.cost import estimate_cost
@@ -36,6 +39,24 @@ _LOCK = threading.Lock()
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+def _deep_merge(base: dict, patch: dict) -> dict:
+    """Deep-merge patch into base.
+
+    - Nested dicts merge recursively.
+    - Scalar and list values replace the base value.
+    - A ``None`` value in patch deletes the key from the result.
+    """
+    result = dict(base)
+    for k, v in patch.items():
+        if v is None:
+            result.pop(k, None)
+        elif isinstance(v, dict) and isinstance(result.get(k), dict):
+            result[k] = _deep_merge(result[k], v)
+        else:
+            result[k] = v
+    return result
 
 
 def job_status(run_id: str) -> dict:
@@ -55,11 +76,43 @@ def cancel(run_id: str) -> dict:
         return dict(_JOBS[run_id])
 
 
-def launch(db_path: str, root: str, source_run_id: str, sample: int, cap: float) -> dict:
+def launch(
+    db_path: str,
+    root: str,
+    source_run_id: str,
+    sample: int,
+    cap: float,
+    *,
+    pipeline_overrides: Optional[dict[str, dict]] = None,
+    task: Optional[Task] = None,
+    only_pipeline: Optional[str] = None,
+    extra_env: Optional[dict[str, str]] = None,
+    on_complete: Optional[Callable[[dict], None]] = None,
+) -> dict:
     """Validate + budget-check synchronously; on success spawn the run and return its new id.
 
-    Returns a job dict: status is one of refused | error | running (then complete | failed via
-    job_status). Never raises for the expected failure modes — the UI shows the message."""
+    Returns a job dict: status is one of refused | error | busy | running (then complete |
+    failed | cancelled via job_status).  Never raises for the expected failure modes — the
+    UI shows the message.
+
+    Parameters
+    ----------
+    pipeline_overrides
+        Mapping config_hash → config deep-merge patch. Each matching source pipeline gets a
+        new PipelineConfig(adapter=same, config=deep_merge(old.config, patch)). Unknown hashes
+        → ``{"status": "error"}`` before any side effect.
+    task
+        Pre-resolved Task to use instead of calling resolve_task from root.
+    only_pipeline
+        Keep only this pipeline (identified by its SOURCE config_hash after applying overrides).
+        Unknown hash → error.
+    extra_env
+        Merged into the new Run's ``env`` dict after the built-ins.
+    on_complete
+        Invoked in the worker thread after ``_JOBS`` is updated with a terminal status
+        (complete / cancelled / failed).  Receives a copy of the final job dict.  Any
+        exception is swallowed and recorded as ``callback_error`` in the job dict.
+    """
     with _LOCK:  # one run at a time — this is a local single-user tool
         if any(j["status"] in ("running", "starting", "cancelling") for j in _JOBS.values()):
             busy = next(j for j in _JOBS.values() if j["status"] in ("running", "starting", "cancelling"))
@@ -73,10 +126,21 @@ def launch(db_path: str, root: str, source_run_id: str, sample: int, cap: float)
     except Exception as e:
         return {"status": "error", "error": f"unknown run {source_run_id}: {e}"}
 
+    # Validate pipeline_overrides and only_pipeline keys early (before any side effects)
+    source_hashes = {pc.config_hash for pc in src.pipelines}
+    if pipeline_overrides:
+        unknown_overrides = set(pipeline_overrides) - source_hashes
+        if unknown_overrides:
+            bad = next(iter(unknown_overrides))
+            return {"status": "error", "error": f"unknown pipeline {bad}"}
+    if only_pipeline is not None and only_pipeline not in source_hashes:
+        return {"status": "error", "error": f"unknown pipeline {only_pipeline}"}
+
     # reconstruct the experiment from the stored run + the on-disk dataset/task
     try:
         dataset = resolve_dataset(root, src.dataset_ref)
-        task = resolve_task(root, src.task_ref)
+        if task is None:
+            task = resolve_task(root, src.task_ref)
     except Exception as e:
         return {"status": "error", "error": (
             f"could not resolve {src.dataset_ref} / {src.task_ref} from {root} — launch the viewer "
@@ -84,12 +148,34 @@ def launch(db_path: str, root: str, source_run_id: str, sample: int, cap: float)
 
     if sample:
         dataset = dataset.sample(sample)
-    pipelines = [get_adapter(pc.adapter)(pc) for pc in src.pipelines]
+
+    # Build pipeline list: apply overrides (deep-merge) and filter by only_pipeline
+    new_pipeline_configs: list[PipelineConfig] = []
+    for pc in src.pipelines:
+        # Filter by source config_hash
+        if only_pipeline is not None and pc.config_hash != only_pipeline:
+            continue
+        if pipeline_overrides and pc.config_hash in pipeline_overrides:
+            new_config = _deep_merge(pc.config, pipeline_overrides[pc.config_hash])
+            new_pipeline_configs.append(PipelineConfig(adapter=pc.adapter, config=new_config))
+        else:
+            new_pipeline_configs.append(pc)
+
+    pipelines = [get_adapter(pc.adapter)(pc) for pc in new_pipeline_configs]
     options = src.options.model_copy(update={"budget_usd": cap, "sample": sample or None})
+
+    # Derive task_ref from the RESOLVED task's actual identity (bug fix: not copied from src)
+    task_ref = f"{task.name}@{task.version}"
+
+    # Build env: built-ins first, then extra_env
+    env: dict[str, str] = {"python": platform.python_version(), "launched_from": source_run_id}
+    if extra_env:
+        env.update(extra_env)
+
     new_run = Run(
-        run_id=uuid.uuid4().hex[:12], dataset_ref=src.dataset_ref, task_ref=src.task_ref,
-        pipelines=src.pipelines, scorers=src.scorers, options=options,
-        env={"python": platform.python_version(), "launched_from": source_run_id},
+        run_id=uuid.uuid4().hex[:12], dataset_ref=src.dataset_ref, task_ref=task_ref,
+        pipelines=new_pipeline_configs, scorers=src.scorers, options=options,
+        env=env,
         status=RunStatus.RUNNING, started_at=_now(),
     )
 
@@ -128,6 +214,17 @@ def launch(db_path: str, root: str, source_run_id: str, sample: int, cap: float)
         except Exception as e:  # surface, never crash the server thread
             with _LOCK:
                 _JOBS[new_run.run_id].update(status="failed", error=str(e), finished_at=_now())
+
+        # Fire on_complete callback AFTER _JOBS is updated to terminal status.
+        # Wrap in try/except — a callback error must never crash the worker or corrupt job state.
+        if on_complete is not None:
+            with _LOCK:
+                final_job = dict(_JOBS[new_run.run_id])
+            try:
+                on_complete(final_job)
+            except Exception as cb_err:
+                with _LOCK:
+                    _JOBS[new_run.run_id]["callback_error"] = str(cb_err)
 
     threading.Thread(target=worker, name=f"ezpz-run-{new_run.run_id}", daemon=True).start()
     return job

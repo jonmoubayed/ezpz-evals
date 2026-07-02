@@ -481,8 +481,12 @@ def test_busy_lock_returns_busy(tmp_path):
 # ---------------------------------------------------------------------------
 
 
-def test_paid_fix_types_return_unsupported(tmp_path):
-    """field_description / task_instructions / pipeline_prompt return unsupported, no ledger change."""
+def test_paid_fix_types_need_cap(tmp_path):
+    """field_description / task_instructions / pipeline_prompt with cap=None → needs_cap, ledger untouched.
+
+    Updated from the M8b seam test (which expected 'unsupported') now that M8c implements
+    these fix types: without a cap they return 'needs_cap' instead of 'unsupported'.
+    """
     from ezpz.climb.fixes import apply_proposal
     from ezpz.climb.ledger import create_proposal, get_proposal
 
@@ -504,8 +508,8 @@ def test_paid_fix_types_return_unsupported(tmp_path):
         rationale=None,
         created_by="bot",
     )
-    result = apply_proposal(store, blobs, str(root), db, p_fd.proposal_id)
-    assert result["status"] == "unsupported"
+    result = apply_proposal(store, blobs, str(root), db, p_fd.proposal_id, cap=None)
+    assert result["status"] == "needs_cap"
     assert get_proposal(store, p_fd.proposal_id).status == "proposed"
 
     # task_instructions
@@ -522,8 +526,8 @@ def test_paid_fix_types_return_unsupported(tmp_path):
         rationale=None,
         created_by="bot",
     )
-    result = apply_proposal(store, blobs, str(root), db, p_ti.proposal_id)
-    assert result["status"] == "unsupported"
+    result = apply_proposal(store, blobs, str(root), db, p_ti.proposal_id, cap=None)
+    assert result["status"] == "needs_cap"
     assert get_proposal(store, p_ti.proposal_id).status == "proposed"
 
     # pipeline_prompt
@@ -541,8 +545,8 @@ def test_paid_fix_types_return_unsupported(tmp_path):
         rationale=None,
         created_by="bot",
     )
-    result = apply_proposal(store, blobs, str(root), db, p_pp.proposal_id)
-    assert result["status"] == "unsupported"
+    result = apply_proposal(store, blobs, str(root), db, p_pp.proposal_id, cap=None)
+    assert result["status"] == "needs_cap"
     assert get_proposal(store, p_pp.proposal_id).status == "proposed"
 
 
