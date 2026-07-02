@@ -83,6 +83,12 @@ const App = (() => {
     const r = await fetch(path + (q.toString() ? '?' + q : ''));
     return r.json();
   }
+  async function postJson(path, body) {
+    try {
+      const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      return { status: r.status, body: await r.json() };
+    } catch (e) { return { status: 0, body: { error: String(e) } }; }
+  }
   function curRun() { return runMeta.runs.find(r => r.id === state.runId) || runMeta.runs[0] || {}; }
 
   async function loadState() {
@@ -109,6 +115,17 @@ const App = (() => {
     } else if (state.view === 'analyze') {
       data.analyze = await api('/api/analyze', { run });
       data.cost = await api('/api/cost', { run });
+    } else if (state.view === 'climb') {
+      const [tr, pr, hi] = await Promise.all([
+        api('/api/climb/triage', { run, limit: 50 }),
+        api('/api/climb/proposals', { run }),
+        api('/api/climb/history', { run }),
+      ]);
+      _climbInit();
+      if (!data.climb) data.climb = {};
+      data.climb.triage = tr;
+      data.climb.proposals = pr;
+      data.climb.history = hi;
     }
     // leaderboard rows power the budget modal; make sure they're available
     if (!data.leaderboard || data.leaderboard.run !== run)
@@ -119,7 +136,7 @@ const App = (() => {
   // ===================== TOP BAR =====================
   function topbar() {
     const r = curRun();
-    const tabs = [['leaderboard', 'Leaderboard'], ['documents', 'Documents'], ['diff', 'Run diff'], ['failures', 'Failures'], ['analyze', 'Analyze']];
+    const tabs = [['leaderboard', 'Leaderboard'], ['documents', 'Documents'], ['diff', 'Run diff'], ['failures', 'Failures'], ['analyze', 'Analyze'], ['climb', 'Climb']];
     const nav = tabs.map(([id, label]) => {
       const on = state.view === id;
       return `<button onclick="App.go('${id}')" style="background:transparent; color:${on ? v('fg') : v('fg3')}; border:none; border-bottom:2px solid ${on ? v('ac') : 'transparent'}; padding:7px 13px 8px; font-size:12px; font-weight:500; cursor:pointer; letter-spacing:.01em;">${label}</button>`;
@@ -662,6 +679,364 @@ const App = (() => {
     </div>`;
   }
 
+  // ===================== CLIMB =====================
+
+  function _climbInit() {
+    if (data.climbMessages === undefined) data.climbMessages = [];
+    if (data.climbSession === undefined) data.climbSession = null;
+    if (data.climbChatOff === undefined) data.climbChatOff = false;
+    if (data.climbChatHint === undefined) data.climbChatHint = null;
+    if (data.climbExpanded === undefined) data.climbExpanded = {};
+    if (data.climbGroupOpen === undefined) data.climbGroupOpen = {};
+    if (data.climbCapPid === undefined) data.climbCapPid = null;
+    if (data.climbCapVal === undefined) data.climbCapVal = state.budgetCap;
+    if (data.climbDelta === undefined) data.climbDelta = {};
+    if (data.climbPollRid === undefined) data.climbPollRid = null;
+    if (data.climbDraftErr === undefined) data.climbDraftErr = {};
+  }
+
+  async function loadClimb() {
+    _climbInit();
+    const run = state.runId;
+    if (!run) { render(); return; }
+    const [tr, pr, hi] = await Promise.all([
+      api('/api/climb/triage', { run, limit: 50 }),
+      api('/api/climb/proposals', { run }),
+      api('/api/climb/history', { run }),
+    ]);
+    if (!data.climb) data.climb = {};
+    data.climb.triage = tr;
+    data.climb.proposals = pr;
+    data.climb.history = hi;
+    render();
+  }
+
+  function climbPollRun(runId) {
+    const tick = async () => {
+      let j;
+      try { j = await (await fetch('/api/run_status?run=' + encodeURIComponent(runId))).json(); }
+      catch (e) { data.climbPollRid = null; render(); return; }
+      if (['running', 'starting', 'cancelling'].includes(j.status)) { render(); setTimeout(tick, 1500); return; }
+      data.climbPollRid = null;
+      if (j.status === 'complete' || j.status === 'cancelled') {
+        await loadState();
+        if (j.status === 'complete' && j.run_id) { state.runId = j.run_id; state.selectedDoc = null; state.diffBase = null; }
+      }
+      loadClimb();
+    };
+    setTimeout(tick, 1200);
+  }
+
+  const _KIND_STYLE = {
+    consensus_vs_gt:        { bg: 'var(--wrD)', fg: 'var(--wr)',  label: 'consensus≠gt' },
+    hallucination_on_absent: { bg: 'var(--haD)', fg: 'var(--ha)',  label: 'hal-on-absent' },
+    near_miss:              { bg: 'var(--miD)', fg: 'var(--mi)',  label: 'near-miss' },
+    systematic_field:       { bg: 'var(--wrD)', fg: 'var(--wr)',  label: 'systematic' },
+    single_outlier:         { bg: 'var(--acD)', fg: 'var(--acT)', label: 'outlier' },
+    error_bucket:           { bg: 'var(--paD)', fg: 'var(--pa)',  label: 'errors' },
+    normalizer_suspect:     { bg: 'var(--panel2)', fg: 'var(--fg3)', label: 'normalizer?' },
+  };
+  const _PAID_FIX = new Set(['field_description', 'task_instructions', 'pipeline_prompt']);
+  const _SPARK_COLORS = ['var(--cor)', 'var(--ac)', 'var(--mi)', 'var(--ha)', 'var(--pa)', 'var(--fg3)'];
+
+  function climbKindChip(kind) {
+    const s = _KIND_STYLE[kind] || { bg: 'var(--panel2)', fg: 'var(--fg3)', label: kind };
+    return `<span style="font-size:8.5px; font-weight:600; letter-spacing:.04em; padding:1px 6px; border-radius:3px; background:${s.bg}; color:${s.fg}; white-space:nowrap; flex:none;">${esc(s.label || kind)}</span>`;
+  }
+
+  function triagePane(items) {
+    const rows = items.map(item => {
+      const aff = item.affected || {};
+      const expanded = data.climbExpanded[item.id];
+      const isInfo = item.informational === true;
+      const hasSugg = item.suggested && !isInfo;
+      const draftErr = data.climbDraftErr[item.id];
+
+      let evidenceHtml = '';
+      if (expanded && (item.evidence || []).length) {
+        evidenceHtml = item.evidence.map(ev => {
+          if (ev.error_class != null) {
+            return `<div style="font-size:10px; color:var(--fg3); padding:2px 0; display:flex; gap:6px; flex-wrap:wrap;">
+              <span style="color:var(--pa); flex:none;">${esc(ev.error_class)}</span>
+              <span style="color:var(--fg4); flex:none;">${esc((ev.pipeline_id || '').slice(0, 7))}</span>
+              <span style="word-break:break-word;">${esc((ev.message || '').slice(0, 80))}</span>
+            </div>`;
+          }
+          const pCol = ev.passed ? 'var(--cor)' : 'var(--wr)';
+          return `<div style="display:flex; align-items:baseline; gap:6px; padding:2px 0; font-size:10px; flex-wrap:wrap;">
+            <span style="color:${pCol}; flex:none; font-weight:600;">${ev.passed ? '✓' : '✗'}</span>
+            <span style="color:var(--fg4); flex:none;">${esc((ev.pipeline_id || '').slice(0, 7))}</span>
+            ${ev.predicted != null ? `<span style="color:var(--fg3);">pred <span style="color:var(--fg);">${esc(String(ev.predicted).slice(0, 25))}</span></span>` : ''}
+            ${ev.expected != null ? `<span style="color:var(--fg3);">exp <span style="color:var(--fg2);">${esc(String(ev.expected).slice(0, 25))}</span></span>` : ''}
+            <span style="color:var(--fg4); font-size:9px;">${esc(ev.gt_state || '')}</span>
+          </div>`;
+        }).join('');
+      }
+
+      return `<div style="padding:10px 12px; border-bottom:1px solid var(--line2);">
+        <div style="display:flex; align-items:center; gap:5px; margin-bottom:4px; flex-wrap:wrap;">
+          ${climbKindChip(item.kind)}
+          ${isInfo ? `<span style="font-size:8.5px; padding:1px 5px; border-radius:3px; background:var(--panel2); color:var(--fg4);">info</span>` : ''}
+          <span style="font-size:9.5px; color:var(--fg4); font-variant-numeric:tabular-nums; margin-left:2px;">rank&nbsp;${item.rank.toFixed(1)}</span>
+        </div>
+        <div style="font-size:11px; color:var(--fg2); margin-bottom:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
+          ${aff.doc_id ? `<span style="color:var(--fg4); font-size:9.5px;">doc</span> ${esc(aff.doc_id.slice(0, 12))}` : ''}
+          ${aff.field ? ` <span style="color:var(--fg4);">·</span> <span style="color:var(--fg);">${esc(aff.field)}</span>` : ''}
+        </div>
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <button onclick="App.climbToggleEvidence('${esc(item.id)}')" style="background:transparent; color:var(--fg4); border:none; font-family:inherit; font-size:9.5px; cursor:pointer; padding:0;">${expanded ? '▲ hide' : `▼ evidence (${(item.evidence || []).length})`}</button>
+          ${hasSugg ? `<button onclick="App.climbDraftProposal('${esc(item.id)}')" style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:4px; font-family:inherit; font-size:9.5px; padding:2px 8px; cursor:pointer;">Draft</button>` : ''}
+        </div>
+        ${expanded && evidenceHtml ? `<div style="margin-top:6px; padding:6px 8px; background:var(--bg); border-radius:4px; border:1px solid var(--line2); max-height:140px; overflow-y:auto;">${evidenceHtml}</div>` : ''}
+        ${draftErr ? `<div style="margin-top:4px; font-size:10px; color:var(--wr);">${esc(draftErr)}</div>` : ''}
+      </div>`;
+    }).join('');
+
+    return `
+    <div style="background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow:hidden;">
+      <div style="padding:10px 13px; font-size:10px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); border-bottom:1px solid var(--line);">Triage queue · ${items.length}</div>
+      <div style="max-height:580px; overflow-y:auto;">${rows || emptyRow('no triage items — run has no suspicious patterns')}</div>
+    </div>`;
+  }
+
+  function chatPane() {
+    const msgs = data.climbMessages || [];
+    const chatOff = data.climbChatOff;
+    const bubbles = msgs.map(m => {
+      const isUser = m.role === 'user';
+      const bubbleBg = isUser ? 'var(--acD)' : 'var(--panel2)';
+      const bubbleFg = isUser ? 'var(--acT)' : 'var(--fg2)';
+      const align = isUser ? 'flex-end' : 'flex-start';
+      return `<div style="display:flex; flex-direction:column; align-items:${align}; margin-bottom:8px;">
+        <div style="max-width:90%; background:${bubbleBg}; border-radius:6px; padding:8px 11px; font-size:11.5px; line-height:1.5; word-break:break-word; white-space:pre-wrap; color:${bubbleFg};">${esc(m.text)}</div>
+        ${m.badge ? `<div style="font-size:9.5px; color:var(--cor); margin-top:3px;">${esc(m.badge)}</div>` : ''}
+      </div>`;
+    }).join('');
+
+    return `
+    <div style="background:var(--panel); border:1px solid var(--line); border-radius:8px; display:flex; flex-direction:column; overflow:hidden;">
+      <div style="padding:10px 13px; font-size:10px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); border-bottom:1px solid var(--line); display:flex; align-items:center; gap:8px;">Chat ${chatOff ? `<span style="font-size:9px; padding:1px 6px; border-radius:3px; background:var(--paD); color:var(--pa);">off</span>` : ''}</div>
+      <div id="climbTranscript" style="flex:1; overflow-y:auto; padding:14px; min-height:320px;">${bubbles || `<div style="color:var(--fg4); font-size:10.5px;">Ask the climb agent to analyze triage items, suggest fixes, or draft proposals. Uses OPENAI_API_KEY.</div>`}</div>
+      <div style="padding:10px 12px; border-top:1px solid var(--line);">
+        ${chatOff ? `<div style="font-size:10px; color:var(--fg4); padding:5px 8px; background:var(--panel2); border-radius:4px; border:1px solid var(--line2); margin-bottom:8px;">${esc(data.climbChatHint || 'Chat unavailable — OPENAI_API_KEY not set. Use triage Draft buttons instead.')}</div>` : ''}
+        <div style="display:flex; gap:8px; align-items:flex-end;">
+          <textarea id="climbChatInput" placeholder="Ask the climb agent…" ${chatOff ? 'disabled' : ''} onkeydown="if(event.key==='Enter'&&!event.shiftKey){event.preventDefault();App.climbSend();}" style="flex:1; background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:5px; padding:7px 9px; font-family:inherit; font-size:11.5px; resize:none; height:58px; outline:none; opacity:${chatOff ? 0.5 : 1};"></textarea>
+          <button onclick="App.climbSend()" ${chatOff ? 'disabled' : ''} style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:5px; padding:8px 14px; font-family:inherit; font-size:11.5px; cursor:${chatOff ? 'not-allowed' : 'pointer'}; white-space:nowrap; opacity:${chatOff ? 0.5 : 1}; flex:none;">Send</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function climbTrajectory(chain, proposals) {
+    if (!chain.length) return '';
+    const allPids = [...new Set(chain.flatMap(e => Object.keys(e.summary || {})))];
+    if (!allPids.length) return '';
+    const accs = chain.flatMap(e =>
+      allPids.map(pid => { const s = e.summary && e.summary[pid]; return (s && s.accuracy != null) ? s.accuracy : null; }).filter(a => a != null)
+    );
+    if (!accs.length) return '';
+
+    const W = 292, H = 90, padL = 32, padR = 8, padT = 8, padB = 22;
+    const plotW = W - padL - padR, plotH = H - padT - padB;
+    let yMin = Math.max(0, Math.min(...accs) - 0.05), yMax = Math.min(1, Math.max(...accs) + 0.03);
+    if (yMax - yMin < 0.1) { yMin = Math.max(0, yMin - 0.05); yMax = Math.min(1, yMax + 0.05); }
+    const X = i => padL + (chain.length > 1 ? i / (chain.length - 1) : 0.5) * plotW;
+    const Y = a => padT + (1 - (a - yMin) / Math.max(yMax - yMin, 0.01)) * plotH;
+
+    const svgContent = allPids.map((pid, pi) => {
+      const col = _SPARK_COLORS[pi % _SPARK_COLORS.length];
+      const pts = chain.map((e, i) => {
+        const s = e.summary && e.summary[pid];
+        if (!s || s.accuracy == null) return null;
+        return { x: X(i), y: Y(s.accuracy), a: s.accuracy, rid: e.run_id };
+      }).filter(Boolean);
+      if (!pts.length) return '';
+      const poly = pts.length > 1
+        ? `<polyline points="${pts.map(p => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')}" fill="none" stroke="${col}" stroke-width="1.5" opacity="0.85"/>`
+        : '';
+      const dots = pts.map(p => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3" fill="${col}" stroke="var(--bg)" stroke-width="1.5"><title>${esc(p.rid.slice(0, 7))} · ${pct1(p.a)}%</title></circle>`).join('');
+      return poly + dots;
+    }).join('');
+
+    const yticks = [yMin, yMax].map(t =>
+      `<text x="${padL - 3}" y="${(Y(t) + 3).toFixed(1)}" text-anchor="end" font-size="8" fill="var(--fg4)">${pct0(t)}%</text>`
+    ).join('');
+
+    const last = chain[chain.length - 1];
+    const bestAcc = last.best_accuracy != null ? pct1(last.best_accuracy) + '%' : '—';
+    const openTriage = last.open_triage != null ? String(last.open_triage) : '?';
+    const appliedByType = {};
+    (proposals || []).filter(p => p.status === 'applied').forEach(p => { appliedByType[p.fix_type] = (appliedByType[p.fix_type] || 0) + 1; });
+    const appliedStr = Object.entries(appliedByType).map(([t, n]) => `${n}×${t}`).join(' ') || '—';
+
+    return `
+    <div style="background:var(--panel2); border:1px solid var(--line); border-radius:6px; padding:11px; margin-bottom:10px;">
+      <div style="font-size:9.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); margin-bottom:6px;">Trajectory · ${chain.length} run${chain.length !== 1 ? 's' : ''}</div>
+      <svg viewBox="0 0 ${W} ${H}" width="100%" style="font-family:inherit; display:block; overflow:visible;">
+        <line x1="${padL}" y1="${padT}" x2="${padL}" y2="${padT + plotH}" stroke="var(--line)" stroke-width="1"/>
+        <line x1="${padL}" y1="${padT + plotH}" x2="${padL + plotW}" y2="${padT + plotH}" stroke="var(--line)" stroke-width="1"/>
+        ${yticks}
+        ${svgContent}
+      </svg>
+      <div style="display:flex; gap:12px; flex-wrap:wrap; margin-top:6px; font-size:10px; color:var(--fg3);">
+        <span><span style="color:var(--fg4);">best</span> <span style="color:var(--cor); font-weight:600;">${esc(bestAcc)}</span></span>
+        <span><span style="color:var(--fg4);">open triage</span> <span style="color:var(--fg2);">${esc(openTriage)}</span></span>
+        <span><span style="color:var(--fg4);">applied</span> <span style="color:var(--fg2);">${esc(appliedStr)}</span></span>
+      </div>
+    </div>`;
+  }
+
+  function climbDeltaBadge(delta) {
+    if (!delta || !delta.per_pipeline) return '';
+    const lines = Object.entries(delta.per_pipeline).map(([pid, d]) => {
+      const bAcc = (delta.before && delta.before[pid] && delta.before[pid].accuracy != null) ? pct1(delta.before[pid].accuracy) : '?';
+      const aAcc = (delta.after && delta.after[pid] && delta.after[pid].accuracy != null) ? pct1(delta.after[pid].accuracy) : '?';
+      const md = d.mean_delta || 0;
+      const col = md > 0.001 ? 'var(--cor)' : md < -0.001 ? 'var(--wr)' : 'var(--fg3)';
+      return `<div style="font-size:10px;"><span style="color:var(--fg4);">${esc(pid.slice(0, 7))}</span> ${esc(bAcc)}% → <span style="color:${col}; font-weight:600;">${esc(aAcc)}%</span> <span style="color:${col};">(${md > 0 ? '+' : ''}${pct1(md)})</span></div>`;
+    }).join('');
+    if (!lines) return '';
+    return `<div style="margin-top:7px; padding:7px 9px; background:var(--corD); border:1px solid var(--cor); border-radius:4px;">
+      <div style="font-size:10px; font-weight:600; color:var(--cor); margin-bottom:4px;">✓ applied · accuracy delta</div>
+      ${lines}
+      ${delta.n_rescored ? `<div style="font-size:9.5px; color:var(--fg4); margin-top:3px;">${delta.n_rescored} cells rescored</div>` : ''}
+    </div>`;
+  }
+
+  function climbProposalCard(p) {
+    const statusStyle = {
+      proposed: { fg: 'var(--ac)',  bg: 'var(--acD)'   },
+      approved: { fg: 'var(--mi)',  bg: 'var(--miD)'   },
+      applied:  { fg: 'var(--cor)', bg: 'var(--corD)'  },
+      rejected: { fg: 'var(--fg4)', bg: 'var(--panel2)' },
+      undone:   { fg: 'var(--fg4)', bg: 'var(--panel2)' },
+      failed:   { fg: 'var(--wr)',  bg: 'var(--wrD)'   },
+    };
+    const ss = statusStyle[p.status] || { fg: 'var(--fg3)', bg: 'var(--panel2)' };
+    const isPaid = _PAID_FIX.has(p.fix_type);
+    const capOpen = data.climbCapPid === p.proposal_id;
+    const inlineDelta = data.climbDelta[p.proposal_id];
+    const capVal = data.climbCapVal != null ? data.climbCapVal : state.budgetCap;
+    const pResult = p.result || {};
+    const polling = data.climbPollRid && pResult.new_run_id === data.climbPollRid;
+
+    // Patch preview per fix_type
+    let patchHtml = '';
+    if (p.fix_type === 'gt_correction' && p.patch && p.patch.changes) {
+      patchHtml = (p.patch.changes || []).slice(0, 3).map(ch => {
+        const bf = ch.before || {}, af = ch.after || {};
+        const bStr = bf.state === 'present' ? `<span style="color:var(--wr);">${esc(String(bf.value ?? ''))}</span>` : `<em style="color:var(--fg4);">${esc(bf.state)}</em>`;
+        const aStr = af.state === 'present' ? `<span style="color:var(--cor);">${esc(String(af.value ?? ''))}</span>` : `<em style="color:var(--fg4);">${esc(af.state)}</em>`;
+        return `<div style="font-size:10px; color:var(--fg3);">${esc(ch.field || '?')} · ${bStr} <span style="color:var(--fg4);">→</span> ${aStr}</div>`;
+      }).join('');
+    } else if ((p.fix_type === 'scorer_config' || p.fix_type === 'field_description' || p.fix_type === 'task_instructions') && p.patch && p.patch.bump_version) {
+      const bv = p.patch.bump_version;
+      const after = p.patch.after != null ? String(p.patch.after).slice(0, 60) : '';
+      patchHtml = `<div style="font-size:10px; color:var(--fg3);">v${esc(String(bv.from || '?'))} → v${esc(String(bv.to || '?'))}${after ? ' · ' + esc(after) : ''}</div>`;
+    } else if (p.fix_type === 'pipeline_prompt' && p.patch && p.patch.config_patch) {
+      patchHtml = Object.entries(p.patch.config_patch).slice(0, 3).map(([k, val]) =>
+        `<div style="font-size:10px; color:var(--fg3);"><span style="color:var(--fg4);">${esc(k)}</span>: ${esc(String(val).slice(0, 50))}</div>`
+      ).join('');
+    } else if (p.patch && p.patch.note) {
+      patchHtml = `<div style="font-size:10px; color:var(--fg3); font-style:italic;">${esc(p.patch.note)}</div>`;
+    }
+
+    // Action buttons
+    let actionsHtml = '';
+    if (p.status === 'proposed') {
+      if (isPaid && !capOpen) {
+        actionsHtml = `
+          <button onclick="App.climbOpenCap('${esc(p.proposal_id)}')" style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Approve…</button>
+          <button onclick="App.climbReject('${esc(p.proposal_id)}')" style="background:transparent; color:var(--fg3); border:1px solid var(--line); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Reject</button>`;
+      } else if (isPaid && capOpen) {
+        actionsHtml = `
+          <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+            <span style="font-size:10px; color:var(--fg3);">cap $</span>
+            <input id="climbCapIn_${esc(p.proposal_id)}" type="number" value="${capVal}" min="1" step="1" oninput="App.climbSetCap(this.value)" style="width:64px; background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:2px 6px; font-family:inherit; font-size:10px;">
+            <button onclick="App.climbApprovePaid('${esc(p.proposal_id)}')" style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Confirm &amp; run</button>
+            <button onclick="App.climbCloseCap()" style="background:transparent; color:var(--fg3); border:1px solid var(--line); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Cancel</button>
+          </div>`;
+      } else {
+        actionsHtml = `
+          <button onclick="App.climbApproveFree('${esc(p.proposal_id)}')" style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Approve</button>
+          <button onclick="App.climbReject('${esc(p.proposal_id)}')" style="background:transparent; color:var(--fg3); border:1px solid var(--line); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Reject</button>`;
+      }
+    } else if (p.status === 'applied') {
+      actionsHtml = `<button onclick="App.climbUndo('${esc(p.proposal_id)}')" style="background:transparent; color:var(--fg3); border:1px solid var(--line); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Undo</button>`;
+    }
+
+    // Refused notice
+    const refusedHtml = pResult.refused
+      ? `<div style="margin-top:5px; font-size:10px; color:var(--wr);">Refused — estimated $${(pResult.refused.estimate_usd || 0).toFixed(2)} exceeds cap</div>`
+      : '';
+
+    return `<div style="padding:10px 11px; border-bottom:1px solid var(--line2);">
+      <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-bottom:4px;">
+        ${climbKindChip(p.fix_type)}
+        ${p.triage_kind ? climbKindChip(p.triage_kind) : ''}
+        <span style="font-size:8.5px; padding:1px 6px; border-radius:3px; background:${ss.bg}; color:${ss.fg}; font-weight:600;">${esc(p.status)}</span>
+        <span style="font-size:9px; color:var(--fg4); margin-left:auto;">${esc(p.created_by)} · ${esc((p.created_at || '').slice(0, 10))}</span>
+      </div>
+      ${(p.target && Object.keys(p.target).length) ? `<div style="font-size:10px; color:var(--fg3); margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${Object.entries(p.target).slice(0, 3).map(([k, val]) => `<span style="color:var(--fg4);">${esc(k)}</span>:${esc(String(val).slice(0, 16))}`).join(' · ')}</div>` : ''}
+      ${patchHtml ? `<div style="padding:5px 7px; background:var(--bg); border-radius:3px; border:1px solid var(--line2); margin-bottom:4px;">${patchHtml}</div>` : ''}
+      ${p.rationale ? `<div style="font-size:10px; color:var(--fg3); font-style:italic; margin-bottom:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(p.rationale)}</div>` : ''}
+      ${actionsHtml ? `<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:5px;">${actionsHtml}</div>` : ''}
+      ${polling ? `<div style="margin-top:5px; font-size:10px; color:var(--ac);">⟳ running ${esc(data.climbPollRid.slice(0, 7))}…</div>` : ''}
+      ${refusedHtml}
+      ${inlineDelta ? climbDeltaBadge(inlineDelta) : ''}
+    </div>`;
+  }
+
+  function proposalsPane(proposals, chain) {
+    const STATUS_ORDER = ['proposed', 'approved', 'applied', 'rejected', 'undone', 'failed'];
+    const byStatus = {};
+    STATUS_ORDER.forEach(s => { byStatus[s] = proposals.filter(p => p.status === s); });
+
+    let html = climbTrajectory(chain, proposals);
+
+    // "Proposed" always visible
+    const proposed = byStatus['proposed'] || [];
+    html += `<div style="font-size:9.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); padding:6px 0 4px; border-top:1px solid var(--line2); margin-top:4px;">Proposed · ${proposed.length}</div>`;
+    html += proposed.length ? proposed.map(p => climbProposalCard(p)).join('') : emptyRow('no pending proposals');
+
+    // Other statuses collapsible
+    for (const st of ['applied', 'approved', 'rejected', 'undone', 'failed']) {
+      const grp = byStatus[st] || [];
+      if (!grp.length) continue;
+      const open = !!(data.climbGroupOpen && data.climbGroupOpen[st]);
+      html += `<button onclick="App.climbToggleGroup('${st}')" style="display:flex; align-items:center; gap:5px; width:100%; text-align:left; background:transparent; border:none; border-top:1px solid var(--line2); padding:7px 0 4px; font-family:inherit; font-size:9.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); cursor:pointer;">${open ? '▲' : '▼'} ${esc(st)} · ${grp.length}</button>`;
+      if (open) html += grp.map(p => climbProposalCard(p)).join('');
+    }
+
+    return `
+    <div style="background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow:hidden;">
+      <div style="padding:10px 13px; font-size:10px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); border-bottom:1px solid var(--line);">Proposals · ${proposals.length}</div>
+      <div style="padding:8px 12px; max-height:600px; overflow-y:auto;">${html || emptyRow('no proposals yet')}</div>
+    </div>`;
+  }
+
+  function climbView() {
+    _climbInit();
+    if (!state.runId) return emptyPanel('No runs found — run `ezpz run <experiment>` first.');
+    const cd = data.climb || {};
+    const items = (cd.triage && cd.triage.items) || [];
+    const proposals = (cd.proposals && cd.proposals.proposals) || [];
+    const chain = (cd.history && cd.history.chain) || [];
+
+    return `
+    <div>
+      <div style="margin-bottom:16px;">
+        <h1 style="margin:0; font-size:17px; font-weight:600; color:var(--fg);">Climb</h1>
+        <p style="margin:4px 0 0; font-size:11.5px; color:var(--fg3);">iterative improvement loop · triage signals · propose fixes · approve &amp; rescore · repeat</p>
+      </div>
+      <div style="display:grid; grid-template-columns:280px 1fr 320px; gap:14px; align-items:start;">
+        ${triagePane(items)}
+        ${chatPane()}
+        ${proposalsPane(proposals, chain)}
+      </div>
+    </div>`;
+  }
+
   // ===================== BUDGET MODAL (estimate-only) =====================
   function budgetData() {
     const board = (data.leaderboard && data.leaderboard.board) || [];
@@ -758,6 +1133,7 @@ const App = (() => {
       case 'diff': return diffView();
       case 'failures': return failuresView();
       case 'analyze': return analyzeView();
+      case 'climb': return climbView();
     }
   }
   function render() {
@@ -783,7 +1159,7 @@ const App = (() => {
   return {
     async init() {
       const q = new URLSearchParams(location.search);
-      const views = ['leaderboard', 'documents', 'diff', 'failures', 'analyze'];
+      const views = ['leaderboard', 'documents', 'diff', 'failures', 'analyze', 'climb'];
       if (views.includes(q.get('view'))) state.view = q.get('view');
       if (['dark', 'light'].includes(q.get('theme'))) state.theme = q.get('theme');
       if (q.get('run')) state.runId = q.get('run');
@@ -841,6 +1217,103 @@ const App = (() => {
       navigator.clipboard && navigator.clipboard.writeText(text);
       const btn = document.getElementById('copyBtn');
       if (btn) { btn.textContent = 'copied ✓'; setTimeout(() => { if (btn) btn.textContent = 'copy run command'; }, 1400); }
+    },
+    // ---- Climb handlers ----
+    climbToggleEvidence(id) { _climbInit(); data.climbExpanded[id] = !data.climbExpanded[id]; render(); },
+    climbToggleGroup(st) { _climbInit(); data.climbGroupOpen[st] = !data.climbGroupOpen[st]; render(); },
+    climbSetCap(val) { data.climbCapVal = +val; render(); },
+    climbOpenCap(pid) { data.climbCapPid = pid; render(); },
+    climbCloseCap() { data.climbCapPid = null; render(); },
+    async climbDraftProposal(itemId) {
+      _climbInit();
+      const items = ((data.climb || {}).triage || {}).items || [];
+      const item = items.find(x => x.id === itemId);
+      if (!item || !item.suggested) return;
+      const { fix_type, target, patch } = item.suggested;
+      // gt_correction: triage patch shape is {current, proposed}; ledger expects {doc_id, changes:[{field, before, after}]}
+      let proposalPatch = patch;
+      if (fix_type === 'gt_correction') {
+        proposalPatch = {
+          doc_id: target.doc_id,
+          changes: [{ field: target.field, before: patch.current, after: patch.proposed }],
+        };
+      }
+      const r = await postJson('/api/climb/propose', {
+        run: state.runId, fix_type, target, patch: proposalPatch,
+        rationale: `drafted from triage ${itemId} (${item.kind})`,
+      });
+      if (r.status === 200) {
+        delete data.climbDraftErr[itemId];
+        loadClimb();
+      } else {
+        data.climbDraftErr[itemId] = (r.body && r.body.error) || 'draft failed';
+        render();
+      }
+    },
+    async climbApproveFree(pid) {
+      const r = await postJson('/api/climb/approve', { id: pid });
+      if (r.status === 200 && r.body && r.body.status === 'applied' && r.body.delta) {
+        _climbInit();
+        data.climbDelta[pid] = r.body.delta;
+      }
+      loadClimb();
+    },
+    async climbApprovePaid(pid) {
+      _climbInit();
+      const cap = data.climbCapVal != null ? data.climbCapVal : state.budgetCap;
+      const r = await postJson('/api/climb/approve', { id: pid, cap });
+      data.climbCapPid = null;
+      if (r.status === 200 && r.body) {
+        const st = r.body.status;
+        const rid = r.body.new_run_id || r.body.run_id;
+        if ((st === 'running' || st === 'launched') && rid) {
+          data.climbPollRid = rid;
+          climbPollRun(rid);
+        }
+      }
+      loadClimb();
+    },
+    async climbReject(pid) {
+      await postJson('/api/climb/reject', { id: pid });
+      loadClimb();
+    },
+    async climbUndo(pid) {
+      const r = await postJson('/api/climb/undo', { id: pid });
+      if (r.status === 200 && r.body && r.body.status === 'undone' && r.body.delta) {
+        _climbInit();
+        data.climbDelta[pid] = r.body.delta;
+      }
+      loadClimb();
+    },
+    async climbSend() {
+      _climbInit();
+      if (data.climbChatOff) return;
+      const ta = document.getElementById('climbChatInput');
+      const msg = ta ? ta.value.trim() : '';
+      if (!msg) return;
+      if (ta) ta.value = '';
+      data.climbMessages.push({ role: 'user', text: msg });
+      render();
+      setTimeout(() => { const t = document.getElementById('climbTranscript'); if (t) t.scrollTop = t.scrollHeight; }, 0);
+      const r = await postJson('/api/chat', { run: state.runId, session: data.climbSession, message: msg });
+      if (r.status === 503) {
+        data.climbChatOff = true;
+        data.climbChatHint = (r.body && r.body.error) || 'Chat unavailable — OPENAI_API_KEY not set.';
+        data.climbMessages.push({ role: 'bot', text: data.climbChatHint });
+        render();
+        return;
+      }
+      if (r.status === 502 || r.status === 0) {
+        data.climbMessages.push({ role: 'bot', text: (r.body && r.body.error) || 'Backend error — try again' });
+        render();
+        return;
+      }
+      const body = r.body || {};
+      if (body.session) data.climbSession = body.session;
+      const pids = body.proposal_ids || [];
+      data.climbMessages.push({ role: 'bot', text: body.reply || '', badge: pids.length ? `drafted ${pids.length} proposal(s)` : null });
+      if (pids.length) { loadClimb(); } else { render(); }
+      setTimeout(() => { const t = document.getElementById('climbTranscript'); if (t) t.scrollTop = t.scrollHeight; }, 0);
     },
   };
 
