@@ -26,10 +26,11 @@ TOOLS = _tools.TOOLS
 # Constants
 # ---------------------------------------------------------------------------
 
-DEFAULT_MODEL = "gpt-4.1-mini"
-# Verified: platform.openai.com/docs/models (2026-07-01).
-# gpt-4.1-mini (released April 2025) is the current cost-efficient model for
-# tool-calling chat at time of writing.  Overridable via EZPZ_CHAT_MODEL env var.
+DEFAULT_MODEL = "gpt-5.4-mini"
+# Verified: https://developers.openai.com/api/docs/models (2026-07-01).
+# gpt-5.4-mini is the docs' current default cost-efficient model with full
+# function-calling support ($0.75/$4.50 per MTok, snapshot gpt-5.4-mini-2026-03-17).
+# Overridable via EZPZ_CHAT_MODEL env var, then the `model` ctor arg.
 
 MAX_TOOL_ROUNDS = 8
 MAX_HISTORY_MESSAGES = 40
