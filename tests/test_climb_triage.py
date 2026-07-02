@@ -6,6 +6,9 @@ signals fire (or don't) as expected. No network, no LLM — pure deterministic l
 
 from __future__ import annotations
 
+import json
+import shutil
+from pathlib import Path
 
 from ezpz.core.document import ABSENT, Document
 from ezpz.core.result import ErrorInfo, ExtractionResult, FieldValue, ResultStatus
@@ -14,6 +17,9 @@ from ezpz.core.score import FieldScore
 from ezpz.core.task import FieldSpec, ScorerRef, Task
 from ezpz.core.values import ValueType
 from ezpz.store.sqlite import SqliteStore
+
+REPO = Path(__file__).resolve().parents[1]
+EXAMPLES = REPO / "examples"
 
 
 # ---------------------------------------------------------------------------
@@ -707,3 +713,230 @@ def test_limit_truncates_queue(tmp_path):
     store = _store(tmp_path)
     assert len(triage_queue(store, "run1", limit=5)) == 5
     assert len(triage_queue(store, "run1", limit=3)) == 3
+
+
+# ---------------------------------------------------------------------------
+# F1 tests: patch must carry RAW values, not display strings
+# ---------------------------------------------------------------------------
+
+
+def _project(tmp_path) -> Path:
+    """Copy examples/ into tmp_path so GT files can be mutated safely."""
+    root = tmp_path / "project"
+    shutil.copytree(str(EXAMPLES), str(root))
+    return root
+
+
+def _run_experiment(tmp_path, root: Path):
+    """Run the fake_invoice_smoke experiment from the copied project root."""
+    from ezpz.adapters.registry import get_adapter
+    from ezpz.config.experiment import ExperimentConfig, resolve_dataset, resolve_task
+    from ezpz.engine.cache import RawResponseCache
+    from ezpz.engine.executor import Executor
+    from ezpz.store.blobs import BlobStore
+
+    db = str(tmp_path / "db.sqlite")
+    store = SqliteStore(db)
+    store.init_db()
+    blobs = BlobStore(str(tmp_path / "blobs"))
+    cache = RawResponseCache(store, blobs)
+    exp = ExperimentConfig.load_yaml(
+        str(root / "experiments" / "fake_invoice_smoke.yaml")
+    )
+    dataset = resolve_dataset(str(root), exp.dataset)
+    task = resolve_task(str(root), exp.task)
+    pipelines = [get_adapter(p.adapter)(p) for p in exp.pipelines]
+    run = Run(
+        run_id="r1",
+        dataset_ref=exp.dataset,
+        task_ref=exp.task,
+        pipelines=exp.pipelines,
+        scorers=exp.scorers,
+        options=exp.options,
+        status=RunStatus.RUNNING,
+    )
+    Executor(store, cache).run(run, dataset, task, pipelines, exp.scorers)
+    return db, store, blobs, cache, exp
+
+
+def test_consensus_patch_carries_raw_currency_value(tmp_path):
+    """F1: consensus_vs_gt patch must carry raw JSON-able values, not display strings.
+
+    Currency field GT = {"amount": "219.00", "currency": "USD"}.
+    Two pipelines agree on wrong value {"amount": "100.00", "currency": "USD"}.
+    patch.current.value and patch.proposed.value must be dicts, not "219.00 USD" strings.
+    """
+    from ezpz.climb.triage import triage_queue
+    from ezpz.core.values import ValueType
+
+    task = _task(("total_amount", ValueType.CURRENCY))
+    pc1, pc2, pc3 = _pc("p1"), _pc("p2"), _pc("p3")
+    p1, p2, p3 = pc1.config_hash, pc2.config_hash, pc3.config_hash
+    doc = "doc1"
+
+    # GT is 219.00 USD; p1 and p2 predict 100.00 USD (wrong consensus)
+    _seed(
+        _store(tmp_path),
+        "run1",
+        [pc1, pc2, pc3],
+        task,
+        {doc: {"total_amount": {"amount": "219.00", "currency": "USD"}}},
+        [
+            _result(doc, p1, {"total_amount": {"amount": "100.00", "currency": "USD"}}),
+            _result(doc, p2, {"total_amount": {"amount": "100.00", "currency": "USD"}}),
+            _result(doc, p3, {"total_amount": {"amount": "219.00", "currency": "USD"}}),
+        ],
+        [
+            _score(doc, p1, "total_amount", False),
+            _score(doc, p2, "total_amount", False),
+            _score(doc, p3, "total_amount", True),
+        ],
+    )
+
+    queue = triage_queue(_store(tmp_path), "run1")
+    items = [i for i in queue if i["kind"] == "consensus_vs_gt"]
+    assert items, "consensus_vs_gt should fire"
+    patch = items[0]["suggested"]["patch"]
+
+    # current and proposed must be raw dict values, not display strings
+    cur = patch["current"]
+    prop = patch["proposed"]
+    assert isinstance(cur["value"], dict), (
+        f"patch.current.value must be a dict, got {cur['value']!r}"
+    )
+    assert isinstance(prop["value"], dict), (
+        f"patch.proposed.value must be a dict, got {prop['value']!r}"
+    )
+    assert cur["value"].get("amount") == "219.00"
+    assert prop["value"].get("amount") == "100.00"
+
+
+def test_consensus_currency_patch_apply_round_trip(tmp_path):
+    """F1 e2e: currency consensus patch → apply → drift guard passes.
+
+    The flagship broken case: currency GT is stored as a dict, patch must carry that
+    same dict form so _matches_before's equality check passes.
+    """
+    from ezpz.climb.fixes import apply_proposal
+    from ezpz.climb.ledger import create_proposal
+    from ezpz.climb.triage import triage_queue
+    from ezpz.store.blobs import BlobStore
+
+    root = _project(tmp_path)
+    _run_experiment(tmp_path, root)  # exercise project layout; unused artifacts discarded
+
+    # Find the doc and rewrite its GT so total_amount is a wrong currency value,
+    # and add two pipelines with the "right" currency consensus
+
+    # Seed a separate store with a currency scenario
+    task2 = _task(("total_amount", ValueType.CURRENCY))
+    pc1, pc2, pc3 = _pc("p1"), _pc("p2"), _pc("p3")
+    p1, p2, p3 = pc1.config_hash, pc2.config_hash, pc3.config_hash
+    doc = "doc_currency"
+
+    store2 = _store(tmp_path / "store2")
+    blobs2 = BlobStore(str(tmp_path / "blobs2"))
+    store2.save_document(
+        Document(doc_id=doc, slug=doc, path="docs/currency.txt"),
+        "ds@1",
+    )
+    gt_dir = tmp_path / "datasets" / "ds" / "gt"
+    gt_dir.mkdir(parents=True)
+    gt_path = gt_dir / "currency.json"
+    # GT on disk: 219.00 USD
+    gt_disk = {"doc_id": doc, "fields": {"total_amount": {"amount": "219.00", "currency": "USD"}}}
+    gt_path.write_text(json.dumps(gt_disk, indent=2) + "\n")
+
+    # Store doc with ground_truth_path
+    from ezpz.core.document import Document as Doc2
+    store2.save_document(
+        Doc2(doc_id=doc, slug=doc, path="docs/currency.txt",
+             ground_truth_path="gt/currency.json"),
+        "ds@1",
+    )
+    store2.save_ground_truth("run2", doc, {"total_amount": {"amount": "219.00", "currency": "USD"}})
+
+    _seed(
+        store2,
+        "run2",
+        [pc1, pc2, pc3],
+        task2,
+        {},  # GT already saved above
+        [
+            _result(doc, p1, {"total_amount": {"amount": "100.00", "currency": "USD"}}),
+            _result(doc, p2, {"total_amount": {"amount": "100.00", "currency": "USD"}}),
+            _result(doc, p3, {"total_amount": {"amount": "219.00", "currency": "USD"}}),
+        ],
+        [
+            _score(doc, p1, "total_amount", False),
+            _score(doc, p2, "total_amount", False),
+            _score(doc, p3, "total_amount", True),
+        ],
+    )
+
+    queue = triage_queue(store2, "run2")
+    items = [i for i in queue if i["kind"] == "consensus_vs_gt"]
+    assert items, "consensus_vs_gt should fire"
+    sugg = items[0]["suggested"]
+    patch_current = sugg["patch"]["current"]
+    patch_proposed = sugg["patch"]["proposed"]
+
+    # Build gt_correction proposal from the suggested patch
+    p = create_proposal(
+        store2,
+        run_id="run2",
+        fix_type="gt_correction",
+        target=sugg["target"],
+        patch={
+            "doc_id": sugg["target"]["doc_id"],
+            "changes": [{
+                "field": sugg["target"]["field"],
+                "before": patch_current,
+                "after": patch_proposed,
+            }],
+        },
+        rationale="triage-derived",
+        created_by="test",
+    )
+
+    root2 = tmp_path
+    result = apply_proposal(store2, blobs2, str(root2), str(tmp_path / "store2" / "db.sqlite"), p.proposal_id)
+    assert result["status"] == "applied", (
+        f"expected applied, got {result!r} — likely drift guard failed due to display-string in patch"
+    )
+
+
+def test_null_consensus_maps_to_absent_patch(tmp_path):
+    """F1: null/empty consensus (pipelines predict None for a present-GT field) → proposed patch = absent."""
+    from ezpz.climb.triage import triage_queue
+
+    task = _task(("amount", ValueType.NUMBER))
+    pc1, pc2 = _pc("p1"), _pc("p2")
+    p1, p2 = pc1.config_hash, pc2.config_hash
+    doc = "doc1"
+
+    # GT is 100; both pipelines predict None (null)
+    _seed(
+        _store(tmp_path),
+        "run1",
+        [pc1, pc2],
+        task,
+        {doc: {"amount": 100}},
+        [
+            _result(doc, p1, {"amount": None}),
+            _result(doc, p2, {"amount": None}),
+        ],
+        [
+            _score(doc, p1, "amount", False),
+            _score(doc, p2, "amount", False),
+        ],
+    )
+
+    queue = triage_queue(_store(tmp_path), "run1")
+    items = [i for i in queue if i["kind"] == "consensus_vs_gt"]
+    assert items, "consensus_vs_gt should fire when pipelines agree on None"
+    patch = items[0]["suggested"]["patch"]
+    proposed = patch["proposed"]
+    assert proposed["state"] == "absent", (
+        f"null consensus should map to 'absent', not {proposed!r}"
+    )

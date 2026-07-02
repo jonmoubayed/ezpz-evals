@@ -232,6 +232,39 @@ def _display(value: Any) -> str:
     return str(value)
 
 
+def _jsonable(value: Any) -> Any:
+    """Convert a canonical Python value to its JSON-serializable disk form.
+
+    This is the inverse of normalize_value: produces the same representation
+    that would appear in a GT file so that _matches_before's equality check
+    passes when comparing against disk state.
+
+    CurrencyValue → {"amount": str(amount), "currency": currency} — matching the
+    string-amount format used in GT JSON files (Decimal stored as str).
+    Lists and dicts are processed recursively.
+    Scalar types (str, int, float, bool, None) pass through unchanged.
+    """
+    if value is None:
+        return None
+    if isinstance(value, CurrencyValue):
+        return {
+            "amount": str(value.amount) if value.amount is not None else None,
+            "currency": value.currency,
+        }
+    if isinstance(value, list):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, dict):
+        return {k: _jsonable(v) for k, v in value.items()}
+    # Decimal (e.g. from numeric fields stored as Decimal by normalize_value)
+    try:
+        from decimal import Decimal
+        if isinstance(value, Decimal):
+            return float(value)
+    except ImportError:
+        pass
+    return value
+
+
 def _gt_state(raw_gt: dict | None, field_name: str) -> tuple[str, Any]:
     """Return (state, raw_value) for this field's ground truth.
 
@@ -398,6 +431,11 @@ def _signal_consensus_vs_gt(
             ]
             count = _cell_score_count(doc_id, field.name, best_pids, scores_by_cell)
             item_id = _item_id(run_id, "consensus_vs_gt", doc_id, field.name, best_pids)
+            # Build the proposed GtState: null consensus means the value is likely absent
+            if consensus_pred is None:
+                proposed_patch = {"state": "absent"}
+            else:
+                proposed_patch = {"state": "present", "value": _jsonable(consensus_pred)}
             items.append(
                 {
                     "id": item_id,
@@ -415,12 +453,9 @@ def _signal_consensus_vs_gt(
                         "patch": {
                             "current": {
                                 "state": "present",
-                                "value": _display(canonical_gt),
+                                "value": _jsonable(canonical_gt),
                             },
-                            "proposed": {
-                                "state": "present",
-                                "value": _display(consensus_pred),
-                            },
+                            "proposed": proposed_patch,
                         },
                     },
                 }
@@ -495,7 +530,7 @@ def _signal_hallucination_on_absent(
                             "current": {"state": "absent"},
                             "proposed": {
                                 "state": "present",
-                                "value": _display(consensus_hall),
+                                "value": _jsonable(consensus_hall),
                             },
                         },
                     },
