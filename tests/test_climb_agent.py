@@ -1,0 +1,417 @@
+"""Tests for the hill-climbing chat agent (M8d). TDD: tests written before implementation.
+
+Uses a stub OpenAI client (no SDK needed — openai package is NOT installed in the test env).
+Tests cover:
+- Scripted tool_calls sequence (get_triage_queue → create_proposal → final text)
+- Agent NEVER applies (proposal stays 'proposed')
+- Malformed JSON arguments → error fed back, loop continues, no crash
+- Invalid patch via create_proposal → {"error": ...} fed back, no ledger row created
+- MAX_TOOL_ROUNDS respected: loop stops after 8 rounds
+- Tool result truncation at TOOL_RESULT_MAX_BYTES with "...truncated" marker
+- History cap (>40 messages → oldest tool payloads dropped, system message intact)
+- Session continuity (same session_id shares history; unknown session_id → fresh)
+- MissingKeyError raised when no client injected and OPENAI_API_KEY absent
+"""
+from __future__ import annotations
+
+import json
+import shutil
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from ezpz.adapters.registry import get_adapter
+from ezpz.config.experiment import ExperimentConfig, resolve_dataset, resolve_task
+from ezpz.core.run import Run, RunStatus
+from ezpz.engine.cache import RawResponseCache
+from ezpz.engine.executor import Executor
+from ezpz.store.blobs import BlobStore
+from ezpz.store.sqlite import SqliteStore
+
+REPO = Path(__file__).resolve().parents[1]
+EXAMPLES = REPO / "examples"
+
+
+# ---------------------------------------------------------------------------
+# Stub OpenAI client (no SDK import)
+# ---------------------------------------------------------------------------
+
+
+def _tool_call(name: str, args_dict: dict, call_id: str = "call_1") -> SimpleNamespace:
+    """Build a stub tool_call SimpleNamespace matching the OpenAI shape."""
+    return SimpleNamespace(
+        id=call_id,
+        function=SimpleNamespace(
+            name=name,
+            arguments=json.dumps(args_dict),
+        ),
+    )
+
+
+def _choice(content: str | None = None, tool_calls=None) -> SimpleNamespace:
+    """Build a stub chat completion response with choices[0].message."""
+    msg = SimpleNamespace(content=content, tool_calls=tool_calls)
+    return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+
+class StubClient:
+    """Mimics openai.OpenAI().chat.completions with scripted responses."""
+
+    def __init__(self, *responses):
+        self._queue = list(responses)
+        self._calls: list[dict] = []
+        self.chat = SimpleNamespace(
+            completions=SimpleNamespace(create=self._create)
+        )
+
+    def _create(self, **kwargs):
+        self._calls.append(kwargs)
+        if not self._queue:
+            return _choice(content="Done.")
+        return self._queue.pop(0)
+
+
+class InfiniteToolClient:
+    """Always returns a tool call — used to test MAX_TOOL_ROUNDS."""
+
+    def __init__(self, tool_name: str = "get_triage_queue"):
+        self._calls = 0
+        self._tc = _choice(tool_calls=[_tool_call(tool_name, {}, "c")])
+        self.chat = SimpleNamespace(
+            completions=SimpleNamespace(create=self._create)
+        )
+
+    def _create(self, **kwargs):
+        self._calls += 1
+        return self._tc
+
+
+# ---------------------------------------------------------------------------
+# Project / store helpers
+# ---------------------------------------------------------------------------
+
+
+def _project(tmp_path: Path) -> Path:
+    """Copy examples/ into tmp_path so GT files can be mutated safely."""
+    root = tmp_path / "project"
+    shutil.copytree(str(EXAMPLES), str(root))
+    return root
+
+
+def _run_experiment(tmp_path: Path, root: Path) -> tuple[str, SqliteStore, BlobStore]:
+    """Run the fake_invoice_smoke experiment; return (db_path, store, blobs)."""
+    db = str(tmp_path / "db.sqlite")
+    store = SqliteStore(db)
+    store.init_db()
+    blobs = BlobStore(str(tmp_path / "blobs"))
+    cache = RawResponseCache(store, blobs)
+    exp = ExperimentConfig.load_yaml(
+        str(root / "experiments" / "fake_invoice_smoke.yaml")
+    )
+    dataset = resolve_dataset(str(root), exp.dataset)
+    task = resolve_task(str(root), exp.task)
+    pipelines = [get_adapter(p.adapter)(p) for p in exp.pipelines]
+    run = Run(
+        run_id="r1",
+        dataset_ref=exp.dataset,
+        task_ref=exp.task,
+        pipelines=exp.pipelines,
+        scorers=exp.scorers,
+        options=exp.options,
+        status=RunStatus.RUNNING,
+    )
+    Executor(store, cache).run(run, dataset, task, pipelines, exp.scorers)
+    return db, store, blobs
+
+
+# ---------------------------------------------------------------------------
+# Tests
+# ---------------------------------------------------------------------------
+
+
+def test_scripted_sequence_proposal_and_reply(tmp_path):
+    """Agent processes get_triage_queue → create_proposal → final text reply."""
+    from ezpz.climb.agent import ClimbAgent
+    from ezpz.climb.ledger import get_proposal
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    responses = [
+        # Turn 1: model calls get_triage_queue
+        _choice(tool_calls=[_tool_call("get_triage_queue", {"limit": 5}, "c1")]),
+        # Turn 2: model calls create_proposal
+        _choice(tool_calls=[_tool_call("create_proposal", {
+            "fix_type": "gt_correction",
+            "target": {"doc_id": "docX", "field": "invoice_number"},
+            "patch": {
+                "doc_id": "docX",
+                "changes": [{
+                    "field": "invoice_number",
+                    "before": {"state": "present", "value": "INV-001"},
+                    "after": {"state": "present", "value": "INV-002"},
+                }],
+            },
+            "rationale": "Triage shows consensus says INV-002",
+        }, "c2")]),
+        # Turn 3: final text
+        _choice(content="I created a proposal to correct the invoice number."),
+    ]
+    client = StubClient(*responses)
+    agent = ClimbAgent(store, str(root), db, client=client)
+    result = agent.chat("r1", None, "Investigate failures and propose a fix.")
+
+    assert result["reply"] == "I created a proposal to correct the invoice number."
+    assert len(result["proposal_ids"]) == 1
+    assert result["turns"] == 3
+
+    # Verify proposal in ledger: status=proposed, created_by=bot
+    pid = result["proposal_ids"][0]
+    p = get_proposal(store, pid)
+    assert p.status == "proposed"
+    assert p.created_by == "bot"
+    assert p.run_id == "r1"
+    assert p.fix_type == "gt_correction"
+
+
+def test_agent_never_applies(tmp_path):
+    """After any scripted run, the proposal must remain status='proposed'."""
+    from ezpz.climb.agent import ClimbAgent
+    from ezpz.climb.ledger import get_proposal
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    responses = [
+        _choice(tool_calls=[_tool_call("create_proposal", {
+            "fix_type": "gt_correction",
+            "target": {"doc_id": "docX"},
+            "patch": {
+                "doc_id": "docX",
+                "changes": [{
+                    "field": "invoice_number",
+                    "before": {"state": "present", "value": "INV-001"},
+                    "after": {"state": "present", "value": "INV-002"},
+                }],
+            },
+            "rationale": "test",
+        }, "c1")]),
+        _choice(content="Proposed."),
+    ]
+    client = StubClient(*responses)
+    agent = ClimbAgent(store, str(root), db, client=client)
+    result = agent.chat("r1", None, "Propose a fix.")
+
+    pid = result["proposal_ids"][0]
+    p = get_proposal(store, pid)
+    # The agent MUST NOT have applied, approved, or transitioned the proposal
+    assert p.status == "proposed"
+
+
+def test_malformed_json_arguments_fed_back_no_crash(tmp_path):
+    """Malformed tool call arguments (invalid JSON) → error fed back; loop continues."""
+    from ezpz.climb.agent import ClimbAgent
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    bad_tc = SimpleNamespace(
+        id="bad_call",
+        function=SimpleNamespace(
+            name="get_triage_queue",
+            arguments="{not: valid json",
+        ),
+    )
+    responses = [
+        _choice(tool_calls=[bad_tc]),
+        _choice(content="Recovered from error."),
+    ]
+    client = StubClient(*responses)
+    agent = ClimbAgent(store, str(root), db, client=client)
+    result = agent.chat("r1", None, "test")
+
+    assert result["reply"] == "Recovered from error."
+    assert result["proposal_ids"] == []
+
+
+def test_invalid_patch_error_no_ledger_row(tmp_path):
+    """Invalid patch for create_proposal → {"error": ...} fed back; no ledger row created."""
+    from ezpz.climb.agent import ClimbAgent
+    from ezpz.climb.ledger import list_proposals
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    responses = [
+        # Patch is missing 'changes' — ledger will reject it
+        _choice(tool_calls=[_tool_call("create_proposal", {
+            "fix_type": "gt_correction",
+            "target": {},
+            "patch": {"doc_id": "docX"},  # missing 'changes'
+            "rationale": "test",
+        }, "c1")]),
+        _choice(content="Understood, the patch was invalid."),
+    ]
+    client = StubClient(*responses)
+    agent = ClimbAgent(store, str(root), db, client=client)
+    result = agent.chat("r1", None, "Try an invalid patch.")
+
+    # No proposal should have been created
+    props = list_proposals(store, run_id="r1")
+    assert len(props) == 0
+    assert result["proposal_ids"] == []
+
+
+def test_max_tool_rounds_stops_loop(tmp_path):
+    """Loop stops after MAX_TOOL_ROUNDS when model always returns tool calls."""
+    from ezpz.climb.agent import MAX_TOOL_ROUNDS, ClimbAgent
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    client = InfiniteToolClient("get_triage_queue")
+    agent = ClimbAgent(store, str(root), db, client=client)
+    result = agent.chat("r1", None, "Loop test.")
+
+    assert client._calls == MAX_TOOL_ROUNDS
+    assert result["turns"] == MAX_TOOL_ROUNDS
+    assert "limit" in result["reply"].lower()
+
+
+def test_tool_result_truncation(tmp_path, monkeypatch):
+    """Tool result > TOOL_RESULT_MAX_BYTES is truncated with '...truncated' marker."""
+    from ezpz.climb import tools as T
+    from ezpz.climb.agent import TOOL_RESULT_MAX_BYTES, ClimbAgent
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    # Monkeypatch dispatch to return a huge payload
+    big_data = {"items": ["x" * 200] * 100}  # ~20KB
+
+    monkeypatch.setattr(T, "dispatch", lambda s, r, rid, name, args: big_data)
+
+    captured: list[str] = []
+
+    class CapturingClient:
+        def __init__(self):
+            self._calls = 0
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self._create)
+            )
+
+        def _create(self, **kwargs):
+            self._calls += 1
+            if self._calls == 1:
+                return _choice(tool_calls=[_tool_call("get_triage_queue", {}, "c1")])
+            # Capture the tool result message from history
+            for m in reversed(kwargs.get("messages", [])):
+                if isinstance(m, dict) and m.get("role") == "tool":
+                    captured.append(m.get("content", ""))
+                    break
+            return _choice(content="Done.")
+
+    client = CapturingClient()
+    agent = ClimbAgent(store, str(root), db, client=client)
+    agent.chat("r1", None, "Get big result.")
+
+    assert captured, "Expected a tool result message in history"
+    tr = captured[0]
+    assert len(tr.encode()) <= TOOL_RESULT_MAX_BYTES + 20  # +20 slack for marker chars
+    assert "truncated" in tr
+
+
+def test_history_cap_drops_tool_payloads_keeps_system(tmp_path):
+    """With >MAX_HISTORY_MESSAGES messages, oldest tool payloads are dropped; system intact."""
+    from ezpz.climb.agent import MAX_HISTORY_MESSAGES, ClimbAgent, _LOCK, _SESSIONS
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    import uuid
+    sid = uuid.uuid4().hex[:12]
+
+    # Build a history well over the cap: system + 22 user/assistant/tool triples = 67 msgs
+    msgs: list[dict] = [{"role": "system", "content": "You are a copilot."}]
+    for i in range(22):
+        msgs.append({"role": "user", "content": f"user msg {i}"})
+        msgs.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": f"c{i}", "type": "function",
+                "function": {"name": "get_triage_queue", "arguments": "{}"},
+            }],
+        })
+        msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"result {i}"})
+
+    with _LOCK:
+        _SESSIONS[sid] = {"messages": msgs, "run_id": "r1"}
+
+    client = StubClient(_choice(content="Trimmed."))
+    agent = ClimbAgent(store, str(root), db, client=client)
+    agent.chat("r1", sid, "One more message.")
+
+    with _LOCK:
+        session = _SESSIONS.get(sid)
+
+    assert session is not None
+    messages = session["messages"]
+    # System message must be first and untouched
+    assert messages[0]["role"] == "system"
+    assert messages[0]["content"] == "You are a copilot."
+    # History was trimmed (allow +5 for the newly added messages in this chat turn)
+    assert len(messages) <= MAX_HISTORY_MESSAGES + 5
+
+
+def test_session_continuity(tmp_path):
+    """Same session_id shares history across calls."""
+    from ezpz.climb.agent import ClimbAgent
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    client = StubClient(
+        _choice(content="First."),
+        _choice(content="Second."),
+    )
+    agent = ClimbAgent(store, str(root), db, client=client)
+
+    r1 = agent.chat("r1", None, "Hello.")
+    sid = r1["session"]
+    assert sid  # non-empty session id
+
+    r2 = agent.chat("r1", sid, "Continue.")
+    assert r2["session"] == sid  # same session returned
+
+
+def test_unknown_session_id_creates_fresh(tmp_path):
+    """Unknown session_id → new session (not the unknown id)."""
+    from ezpz.climb.agent import ClimbAgent
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    client = StubClient(_choice(content="Fresh."))
+    agent = ClimbAgent(store, str(root), db, client=client)
+
+    r = agent.chat("r1", "does-not-exist-xyz", "Hi.")
+    assert r["session"] != "does-not-exist-xyz"
+
+
+def test_missing_key_error_without_client(tmp_path, monkeypatch):
+    """MissingKeyError raised when no client injected and OPENAI_API_KEY is absent."""
+    from ezpz.climb.agent import ClimbAgent, MissingKeyError
+
+    db = str(tmp_path / "db.sqlite")
+    store = SqliteStore(db)
+    store.init_db()
+    root = tmp_path / "project"
+    root.mkdir()
+
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    agent = ClimbAgent(store, str(root), db)
+    with pytest.raises(MissingKeyError):
+        agent.chat("r1", None, "test")
