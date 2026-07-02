@@ -94,7 +94,10 @@ _LOCK = threading.Lock()
 def _trim_history(messages: list[dict]) -> list[dict]:
     """Cap history at MAX_HISTORY_MESSAGES.
 
-    Drop oldest tool-role payloads first, then oldest non-system messages.
+    Drop oldest tool-role payloads first, then oldest non-system messages in
+    user+assistant chunks of 2 (dropping singles would orphan an assistant
+    reply — possibly one carrying tool_calls — at the head of the history).
+    Singles are dropped only when fewer than 2 non-system messages remain.
     The system message (role='system') is never dropped.
     """
     if len(messages) <= MAX_HISTORY_MESSAGES:
@@ -111,15 +114,18 @@ def _trim_history(messages: list[dict]) -> list[dict]:
         else:
             i += 1
 
-    # Phase 2: if still over cap, drop oldest non-system messages
+    # Phase 2: if still over cap, drop the oldest non-system messages two at a
+    # time (user+assistant pairs) so the head of the remaining history is never
+    # an orphaned assistant / tool-call message; fall back to singles only when
+    # fewer than 2 non-system messages remain.
     while len(result) > MAX_HISTORY_MESSAGES:
-        dropped = False
-        for j, m in enumerate(result):
-            if m.get("role") != "system":
-                result.pop(j)
-                dropped = True
-                break
-        if not dropped:
+        non_sys = [j for j, m in enumerate(result) if m.get("role") != "system"][:2]
+        if len(non_sys) == 2:
+            result.pop(non_sys[1])  # higher index first so the lower stays valid
+            result.pop(non_sys[0])
+        elif non_sys:
+            result.pop(non_sys[0])
+        else:
             break  # only system messages remain; cannot trim further
 
     return result
@@ -202,7 +208,7 @@ class ClimbAgent:
         client = self._get_client()
 
         with _LOCK:
-            # Resolve session: existing or new
+            # Resolve session: existing or new. _LOCK guards the _SESSIONS map only.
             if session_id and session_id in _SESSIONS:
                 session = _SESSIONS[session_id]
                 sid = session_id
@@ -211,14 +217,38 @@ class ClimbAgent:
                 session = {
                     "messages": [{"role": "system", "content": SYSTEM_PROMPT}],
                     "run_id": run_id,
+                    "lock": threading.Lock(),
                 }
                 _SESSIONS[sid] = session
+            # Sessions seeded without a lock (e.g. by tests) get one here, under _LOCK
+            session_lock = session.setdefault("lock", threading.Lock())
 
+        # Hold the per-session lock from snapshot through write-back so concurrent
+        # chats on the SAME session serialize (no lost update); different sessions
+        # stay parallel.
+        with session_lock:
             messages = list(session["messages"])
+            messages.append({"role": "user", "content": message})
+            reply, proposal_ids, turns = self._loop(client, run_id, messages)
+            session["messages"] = _trim_history(messages)
 
-        # Append the new user message
-        messages.append({"role": "user", "content": message})
+        return {
+            "session": sid,
+            "reply": reply,
+            "proposal_ids": proposal_ids,
+            "turns": turns,
+        }
 
+    def _loop(
+        self,
+        client: Any,
+        run_id: str,
+        messages: list[dict],
+    ) -> tuple[str, list[str], int]:
+        """Run the tool-calling loop, mutating `messages` in place.
+
+        Returns (reply, proposal_ids, turns).
+        """
         proposal_ids: list[str] = []
         turns = 0
 
@@ -303,15 +333,4 @@ class ClimbAgent:
             else:
                 reply = "[tool round limit reached — stopping]"
 
-        # Trim history before saving
-        messages = _trim_history(messages)
-
-        with _LOCK:
-            _SESSIONS[sid]["messages"] = messages
-
-        return {
-            "session": sid,
-            "reply": reply,
-            "proposal_ids": proposal_ids,
-            "turns": turns,
-        }
+        return reply, proposal_ids, turns

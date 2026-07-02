@@ -347,8 +347,9 @@ def test_http_chat_503_without_api_key(tmp_path, monkeypatch):
         status, body = _post(base + "/api/chat", {"run": "r1", "message": "hello"})
         assert status == 503
         assert "error" in body
-        # Error message should mention the key
+        # Pin the full 503 contract from the brief
         assert "OPENAI_API_KEY" in body["error"]
+        assert "triage and manual proposals still work" in body["error"]
     finally:
         httpd.shutdown()
 

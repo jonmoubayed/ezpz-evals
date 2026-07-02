@@ -366,8 +366,8 @@ def test_history_cap_drops_tool_payloads_keeps_system(tmp_path):
 
 
 def test_session_continuity(tmp_path):
-    """Same session_id shares history across calls."""
-    from ezpz.climb.agent import ClimbAgent
+    """Same session_id shares history across calls — and history actually accumulates."""
+    from ezpz.climb.agent import _LOCK, _SESSIONS, ClimbAgent
 
     root = _project(tmp_path)
     db, store, blobs = _run_experiment(tmp_path, root)
@@ -384,6 +384,138 @@ def test_session_continuity(tmp_path):
 
     r2 = agent.chat("r1", sid, "Continue.")
     assert r2["session"] == sid  # same session returned
+
+    # The second call's REQUEST must carry the first exchange (real accumulation,
+    # not just an id round-trip)
+    second_call_msgs = client._calls[1]["messages"]
+    assert any(
+        m.get("role") == "user" and m.get("content") == "Hello."
+        for m in second_call_msgs
+    )
+    assert any(
+        m.get("role") == "assistant" and m.get("content") == "First."
+        for m in second_call_msgs
+    )
+
+    # Stored session history: system + user/assistant + user/assistant, in order
+    with _LOCK:
+        messages = list(_SESSIONS[sid]["messages"])
+    assert [m["role"] for m in messages] == [
+        "system", "user", "assistant", "user", "assistant",
+    ]
+    assert [m["content"] for m in messages[1:]] == [
+        "Hello.", "First.", "Continue.", "Second.",
+    ]
+
+
+def test_concurrent_chats_same_session_no_lost_update(tmp_path):
+    """Two threads chat() into the same session concurrently → both turns persist.
+
+    The stub's FIRST create() blocks on an Event so the second thread arrives while
+    the first is mid-call. Without per-session locking both threads snapshot the same
+    history and the later write-back silently drops the earlier turn (last-writer-wins).
+    """
+    import threading as th
+    import time
+    import uuid
+
+    from ezpz.climb.agent import _LOCK, _SESSIONS, ClimbAgent
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    started = th.Event()   # first create() reached
+    release = th.Event()   # let the first create() return
+
+    class SlowFirstClient:
+        def __init__(self):
+            self._n = 0
+            self._mu = th.Lock()
+            self.chat = SimpleNamespace(
+                completions=SimpleNamespace(create=self._create)
+            )
+
+        def _create(self, **kwargs):
+            with self._mu:
+                self._n += 1
+                n = self._n
+            if n == 1:
+                started.set()
+                release.wait(timeout=10)  # hold the first call open to force overlap
+            return _choice(content=f"reply {n}")
+
+    # Seed a shared session so both threads target the same id
+    sid = uuid.uuid4().hex[:12]
+    with _LOCK:
+        _SESSIONS[sid] = {
+            "messages": [{"role": "system", "content": "sys"}],
+            "run_id": "r1",
+        }
+
+    client = SlowFirstClient()
+    agent = ClimbAgent(store, str(root), db, client=client)
+    errors: list[BaseException] = []
+
+    def worker(msg: str) -> None:
+        try:
+            agent.chat("r1", sid, msg)
+        except BaseException as exc:  # surface thread failures in the main thread
+            errors.append(exc)
+
+    t1 = th.Thread(target=worker, args=("first message",))
+    t2 = th.Thread(target=worker, args=("second message",))
+    t1.start()
+    assert started.wait(timeout=10)  # t1 is inside the blocked API call
+    t2.start()
+    time.sleep(0.2)  # give t2 time to reach the contention point
+    release.set()
+    t1.join(timeout=15)
+    t2.join(timeout=15)
+    assert not errors, errors
+
+    with _LOCK:
+        messages = list(_SESSIONS[sid]["messages"])
+
+    # BOTH conversations' turns present: system + 2 user + 2 assistant, no lost update
+    assert messages[0]["role"] == "system"
+    users = [m["content"] for m in messages if m["role"] == "user"]
+    assistants = [m["content"] for m in messages if m["role"] == "assistant"]
+    assert sorted(users) == ["first message", "second message"]
+    assert sorted(assistants) == ["reply 1", "reply 2"]
+    assert len(messages) == 5
+
+
+def test_trim_history_pairs_no_orphaned_assistant_head():
+    """Phase-2 trim drops user+assistant chunks of 2 — the head of the remaining
+    history is never an orphaned assistant/tool-call message (odd-drop case)."""
+    from ezpz.climb.agent import MAX_HISTORY_MESSAGES, _trim_history
+
+    # system + 30 user/assistant pairs = 61 messages; cap 40 → 21 over (odd count).
+    # Single-message dropping would remove 21 messages, leaving an assistant at
+    # the head of the tail; pair-dropping removes 22 and keeps user-first order.
+    msgs: list[dict] = [{"role": "system", "content": "sys"}]
+    for i in range(30):
+        msgs.append({"role": "user", "content": f"u{i}"})
+        msgs.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{
+                "id": f"c{i}", "type": "function",
+                "function": {"name": "get_triage_queue", "arguments": "{}"},
+            }],
+        })
+
+    trimmed = _trim_history(msgs)
+    assert len(trimmed) <= MAX_HISTORY_MESSAGES
+    assert trimmed[0]["role"] == "system"
+    # First non-system message must be a user message, never an orphaned assistant
+    assert trimmed[1]["role"] == "user"
+    # Pairing preserved throughout: user/assistant alternation with no gaps
+    tail_roles = [m["role"] for m in trimmed[1:]]
+    assert all(
+        r == ("user" if i % 2 == 0 else "assistant")
+        for i, r in enumerate(tail_roles)
+    )
 
 
 def test_unknown_session_id_creates_fresh(tmp_path):
