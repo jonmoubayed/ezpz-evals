@@ -161,7 +161,7 @@ _KNOWN_FIX_TYPES = set(_VALIDATORS)
 # {current_status: set_of_allowed_next_statuses}
 _TRANSITIONS: dict[str, set[str]] = {
     "proposed": {"approved", "rejected", "applied", "failed"},
-    "approved": {"applied", "rejected", "failed"},
+    "approved": {"applied", "rejected", "failed", "undone"},  # undone: cancel/crash recovery
     "applied": {"undone"},
     "failed": set(),  # terminal (re-apply requires a new proposal)
     "rejected": set(),  # terminal

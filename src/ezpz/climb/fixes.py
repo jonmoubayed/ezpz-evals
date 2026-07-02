@@ -41,6 +41,20 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
+def _merge_result(store: Any, proposal_id: str, extra: dict) -> dict:
+    """Load the current proposal result and merge extra into it.
+
+    Used by paid fix failure paths so previously recorded data (refused payload,
+    new_run_id, etc.) is preserved across multiple apply attempts or on_complete
+    callbacks.  Falls back to {} if the proposal can't be loaded.
+    """
+    try:
+        current = store.load_proposal(proposal_id).result or {}
+    except Exception:
+        current = {}
+    return {**current, **extra}
+
+
 def _norm_scorer_refs(scorers: Optional[list]) -> Optional[list]:
     """Normalize scorer-ref dicts for drift comparison.
 
@@ -446,9 +460,10 @@ def _apply_field_description(
 
     if job["status"] == "refused":
         setup_done.set()
+        merged = _merge_result(store, proposal_id, {"refused": {"estimate_usd": job.get("estimate_usd")}})
         store.update_proposal(
             proposal_id,
-            result_json=json.dumps({"refused": {"estimate_usd": job.get("estimate_usd")}}),
+            result_json=json.dumps(merged),
             updated_at=_now(),
         )
         return {
@@ -459,9 +474,10 @@ def _apply_field_description(
 
     if job["status"] == "error":
         setup_done.set()
+        merged = _merge_result(store, proposal_id, {"error": job.get("error")})
         store.update_proposal(
             proposal_id,
-            result_json=json.dumps({"error": job.get("error")}),
+            result_json=json.dumps(merged),
             updated_at=_now(),
         )
         return {"status": "error", "proposal_id": proposal_id, "error": job.get("error")}
@@ -482,11 +498,12 @@ def _apply_field_description(
     task_path.write_bytes(new_yaml_bytes)
     after_blob = blobs.put(new_yaml_bytes)
 
+    merged = _merge_result(store, proposal_id, {"new_run_id": job["run_id"], "job": "running"})
     store.update_proposal(
         proposal_id,
         before_blob=before_blob,
         after_blob=after_blob,
-        result_json=json.dumps({"new_run_id": job["run_id"], "job": "running"}),
+        result_json=json.dumps(merged),
         updated_at=_now(),
     )
     setup_done.set()  # signal on_complete that setup is complete
@@ -581,9 +598,10 @@ def _apply_task_instructions(
 
     if job["status"] == "refused":
         setup_done.set()
+        merged = _merge_result(store, proposal_id, {"refused": {"estimate_usd": job.get("estimate_usd")}})
         store.update_proposal(
             proposal_id,
-            result_json=json.dumps({"refused": {"estimate_usd": job.get("estimate_usd")}}),
+            result_json=json.dumps(merged),
             updated_at=_now(),
         )
         return {
@@ -594,9 +612,10 @@ def _apply_task_instructions(
 
     if job["status"] == "error":
         setup_done.set()
+        merged = _merge_result(store, proposal_id, {"error": job.get("error")})
         store.update_proposal(
             proposal_id,
-            result_json=json.dumps({"error": job.get("error")}),
+            result_json=json.dumps(merged),
             updated_at=_now(),
         )
         return {"status": "error", "proposal_id": proposal_id, "error": job.get("error")}
@@ -616,11 +635,12 @@ def _apply_task_instructions(
     task_path.write_bytes(new_yaml_bytes)
     after_blob = blobs.put(new_yaml_bytes)
 
+    merged = _merge_result(store, proposal_id, {"new_run_id": job["run_id"], "job": "running"})
     store.update_proposal(
         proposal_id,
         before_blob=before_blob,
         after_blob=after_blob,
-        result_json=json.dumps({"new_run_id": job["run_id"], "job": "running"}),
+        result_json=json.dumps(merged),
         updated_at=_now(),
     )
     setup_done.set()
@@ -683,9 +703,10 @@ def _apply_pipeline_prompt(
 
     if job["status"] == "refused":
         setup_done.set()
+        merged = _merge_result(store, proposal_id, {"refused": {"estimate_usd": job.get("estimate_usd")}})
         store.update_proposal(
             proposal_id,
-            result_json=json.dumps({"refused": {"estimate_usd": job.get("estimate_usd")}}),
+            result_json=json.dumps(merged),
             updated_at=_now(),
         )
         return {
@@ -696,9 +717,10 @@ def _apply_pipeline_prompt(
 
     if job["status"] == "error":
         setup_done.set()
+        merged = _merge_result(store, proposal_id, {"error": job.get("error")})
         store.update_proposal(
             proposal_id,
-            result_json=json.dumps({"error": job.get("error")}),
+            result_json=json.dumps(merged),
             updated_at=_now(),
         )
         return {"status": "error", "proposal_id": proposal_id, "error": job.get("error")}
@@ -713,9 +735,10 @@ def _apply_pipeline_prompt(
         }
 
     # status == "running" — no disk artifact for pipeline_prompt (blobs stay NULL)
+    merged = _merge_result(store, proposal_id, {"new_run_id": job["run_id"], "job": "running"})
     store.update_proposal(
         proposal_id,
-        result_json=json.dumps({"new_run_id": job["run_id"], "job": "running"}),
+        result_json=json.dumps(merged),
         updated_at=_now(),
     )
     setup_done.set()
@@ -806,11 +829,27 @@ def undo_proposal(
     try:
         p = get_proposal(store, proposal_id)
 
-        if p.status != "applied":
+        if p.status == "approved":
+            # Recovery path: paid YAML fix was launched but run was cancelled/server died.
+            # Undo is only legal when before_blob is present (disk was mutated by apply).
+            if not p.before_blob:
+                return {
+                    "status": "invalid_state",
+                    "proposal_id": proposal_id,
+                    "error": (
+                        "proposal status is 'approved' with no before_blob; "
+                        "undo requires disk mutation (before_blob present)"
+                    ),
+                }
+            # Fall through to the fix-type dispatchers below; they handle both statuses.
+        elif p.status != "applied":
             return {
                 "status": "invalid_state",
                 "proposal_id": proposal_id,
-                "error": f"proposal status is '{p.status}'; undo requires 'applied'",
+                "error": (
+                    f"proposal status is '{p.status}'; "
+                    "undo requires 'applied' or 'approved' (with before_blob)"
+                ),
             }
 
         if p.fix_type == "gt_correction":
@@ -899,7 +938,14 @@ def _undo_gt_correction(
                 "proposal_id": proposal_id,
                 "error": "before_blob is None but created_file is not set",
             }
-        restored_bytes = blobs.get(p.before_blob)
+        try:
+            restored_bytes = blobs.get(p.before_blob)
+        except KeyError:
+            return {
+                "status": "failed_undo",
+                "proposal_id": proposal_id,
+                "error": f"snapshot blob missing: {p.before_blob}",
+            }
         gt_path.write_bytes(restored_bytes)
 
     # Restore pinned GT: reverse-apply the patch (apply 'before' states to current pinned)
@@ -992,7 +1038,14 @@ def _undo_scorer_config(
         }
 
     # Restore YAML byte-identical from before_blob
-    restored_bytes = blobs.get(p.before_blob)
+    try:
+        restored_bytes = blobs.get(p.before_blob)
+    except KeyError:
+        return {
+            "status": "failed_undo",
+            "proposal_id": proposal_id,
+            "error": f"snapshot blob missing: {p.before_blob}",
+        }
     task_path.write_bytes(restored_bytes)
 
     # Rescore with the restored YAML as override (pinned task row is still the original)
@@ -1056,11 +1109,21 @@ def _undo_yaml_fix(
         }
 
     # Restore YAML byte-identical from before_blob
-    restored_bytes = blobs.get(p.before_blob)
+    try:
+        restored_bytes = blobs.get(p.before_blob)
+    except KeyError:
+        return {
+            "status": "failed_undo",
+            "proposal_id": proposal_id,
+            "error": f"snapshot blob missing: {p.before_blob}",
+        }
     task_path.write_bytes(restored_bytes)
 
     new_run_id = (p.result or {}).get("new_run_id", "")
-    note = f"yaml restored; derived run {new_run_id} remains as an immutable record"
+    if new_run_id:
+        note = f"yaml restored; derived run {new_run_id} remains as an immutable record"
+    else:
+        note = "yaml restored; run never completed"
     set_status(store, proposal_id, "undone", result={"note": note})
     return {"status": "undone", "proposal_id": proposal_id, "note": note}
 

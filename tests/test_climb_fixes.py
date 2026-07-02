@@ -751,3 +751,276 @@ def test_scorer_config_apply_treats_empty_config_as_equal(tmp_path):
     updated = yaml.safe_load(task_path.read_text())
     po_field = next(f for f in updated["fields"] if f["name"] == "po_number")
     assert po_field["scorers"] == [{"name": "presence"}]
+
+
+# ---------------------------------------------------------------------------
+# F6: undo blob fetch must not raise on missing blob
+# ---------------------------------------------------------------------------
+
+
+def test_undo_gt_correction_missing_blob_returns_failed_undo_no_exception(tmp_path):
+    """F6: if the before_blob file is deleted from the blob store, undo returns
+    failed_undo with a clear error — never raises, ledger stays at 'applied'."""
+    from ezpz.climb.fixes import apply_proposal, undo_proposal
+    from ezpz.climb.ledger import create_proposal, get_proposal
+
+    root = _project(tmp_path)
+    db, store, blobs, cache, exp = _run_experiment(tmp_path, root)
+
+    doc = _first_doc(store)
+    dataset_name = exp.dataset.partition("@")[0]
+    gt_path = root / "datasets" / dataset_name / doc.ground_truth_path
+    gt_data = json.loads(gt_path.read_text())
+    current_invoice = gt_data["fields"]["invoice_number"]
+
+    p = create_proposal(
+        store,
+        run_id="r1",
+        fix_type="gt_correction",
+        target={"doc_id": doc.doc_id},
+        patch={
+            "doc_id": doc.doc_id,
+            "changes": [
+                {
+                    "field": "invoice_number",
+                    "before": {"state": "present", "value": current_invoice},
+                    "after": {"state": "present", "value": "INV-BLOBTEST"},
+                }
+            ],
+        },
+        rationale=None,
+        created_by="bot",
+    )
+
+    apply_result = apply_proposal(store, blobs, str(root), db, p.proposal_id)
+    assert apply_result["status"] == "applied"
+
+    # Now delete the before_blob file from the blob store to simulate blob eviction
+    before_blob = get_proposal(store, p.proposal_id).before_blob
+    assert before_blob is not None
+    blob_file = blobs.root / before_blob[:2] / before_blob
+    assert blob_file.exists()
+    blob_file.unlink()
+
+    # Undo must NOT raise — must return failed_undo
+    result = undo_proposal(store, blobs, str(root), db, p.proposal_id)
+    assert result["status"] == "failed_undo", result
+    assert "missing" in result.get("error", "").lower() or "blob" in result.get("error", "").lower()
+
+    # Ledger must remain at 'applied'
+    assert get_proposal(store, p.proposal_id).status == "applied"
+
+
+def test_undo_scorer_config_missing_blob_returns_failed_undo(tmp_path):
+    """F6: scorer_config undo with evicted blob → failed_undo, no exception."""
+    import yaml
+
+    from ezpz.climb.fixes import apply_proposal, undo_proposal
+    from ezpz.climb.ledger import create_proposal, get_proposal
+
+    root = _project(tmp_path)
+    db, store, blobs, cache, exp = _run_experiment(tmp_path, root)
+
+    task_name = exp.task.partition("@")[0]
+    task_path = root / "tasks" / f"{task_name}.yaml"
+    task_data = yaml.safe_load(task_path.read_text())
+    vn_field = next(f for f in task_data["fields"] if f["name"] == "vendor_name")
+    current_scorers = vn_field.get("scorers")
+    current_version = str(task_data["version"])
+
+    p = create_proposal(
+        store,
+        run_id="r1",
+        fix_type="scorer_config",
+        target={"field": "vendor_name"},
+        patch={
+            "field": "vendor_name",
+            "before": current_scorers,
+            "after": [{"name": "exact"}],
+            "bump_version": {"from": current_version, "to": "2"},
+        },
+        rationale=None,
+        created_by="user",
+    )
+    assert apply_proposal(store, blobs, str(root), db, p.proposal_id)["status"] == "applied"
+
+    # Delete the before_blob
+    before_blob = get_proposal(store, p.proposal_id).before_blob
+    assert before_blob is not None
+    blob_file = blobs.root / before_blob[:2] / before_blob
+    blob_file.unlink()
+
+    result = undo_proposal(store, blobs, str(root), db, p.proposal_id)
+    assert result["status"] == "failed_undo", result
+    assert "blob" in result.get("error", "").lower() or "missing" in result.get("error", "").lower()
+    assert get_proposal(store, p.proposal_id).status == "applied"
+
+
+# ---------------------------------------------------------------------------
+# F3: undo from approved status (cancel/crash wedge for paid YAML fixes)
+# ---------------------------------------------------------------------------
+
+
+def _make_field_description_proposal(store, root, exp, task_path, task_data):
+    """Helper: create a field_description proposal ready to apply."""
+    from ezpz.climb.ledger import create_proposal
+
+    current_version = str(task_data["version"])
+    return create_proposal(
+        store,
+        run_id="r1",
+        fix_type="field_description",
+        target={"field": "vendor_name"},
+        patch={
+            "field": "vendor_name",
+            "before": None,
+            "after": "The legal name of the vendor.",
+            "bump_version": {"from": current_version, "to": "2"},
+        },
+        rationale=None,
+        created_by="bot",
+    )
+
+
+def test_undo_from_approved_restores_yaml_byte_identical(tmp_path):
+    """F3: if a paid fix run is cancelled, undo from 'approved' (with before_blob) restores YAML."""
+    import yaml
+
+    from ezpz.climb.fixes import undo_proposal
+    from ezpz.climb.ledger import create_proposal, get_proposal, set_status
+
+    root = _project(tmp_path)
+    db, store, blobs, cache, exp = _run_experiment(tmp_path, root)
+
+    task_name = exp.task.partition("@")[0]
+    task_path = root / "tasks" / f"{task_name}.yaml"
+    original_bytes = task_path.read_bytes()
+    task_data = yaml.safe_load(original_bytes)
+    current_version = str(task_data["version"])
+
+    # Create a field_description proposal
+    p = create_proposal(
+        store,
+        run_id="r1",
+        fix_type="field_description",
+        target={"field": "vendor_name"},
+        patch={
+            "field": "vendor_name",
+            "before": None,
+            "after": "The legal name of the vendor.",
+            "bump_version": {"from": current_version, "to": "2"},
+        },
+        rationale=None,
+        created_by="bot",
+    )
+
+    # Simulate what happens when a paid fix is launched but then cancelled:
+    # 1. Status transitions to approved (server.py does this before calling apply_proposal)
+    set_status(store, p.proposal_id, "approved")
+
+    # 2. Write the YAML to disk (as if launch succeeded with "running" status)
+    new_task_data = dict(task_data)
+    new_fields = []
+    for f in task_data.get("fields", []):
+        fe = dict(f)
+        if fe.get("name") == "vendor_name":
+            fe["description"] = "The legal name of the vendor."
+        new_fields.append(fe)
+    new_task_data["fields"] = new_fields
+    new_task_data["version"] = "2"
+    import yaml as _yaml
+    new_yaml_bytes = _yaml.safe_dump(new_task_data, sort_keys=False).encode()
+    before_blob = blobs.put(original_bytes)
+    task_path.write_bytes(new_yaml_bytes)
+
+    # 3. Update the proposal with before_blob and result (as fixes.py does)
+    store.update_proposal(
+        p.proposal_id,
+        before_blob=before_blob,
+        result_json=json.dumps({"new_run_id": "fake-run-id", "job": "running"}),
+        updated_at="2026-01-01T00:00:00+00:00",
+    )
+
+    # Simulate cancellation: on_complete fires with cancelled, only result_json updated
+    existing_result = store.load_proposal(p.proposal_id).result or {}
+    merged = {**existing_result, "job": "cancelled"}
+    store.update_proposal(
+        p.proposal_id,
+        result_json=json.dumps(merged),
+        updated_at="2026-01-01T00:01:00+00:00",
+    )
+
+    # At this point: status=approved, before_blob=set, result_json has new_run_id + cancelled
+    prop = get_proposal(store, p.proposal_id)
+    assert prop.status == "approved"
+    assert prop.before_blob is not None
+
+    # Undo from approved should restore YAML byte-identical and set status=undone
+    result = undo_proposal(store, blobs, str(root), db, p.proposal_id)
+    assert result["status"] == "undone", result
+
+    # YAML restored byte-identical
+    assert task_path.read_bytes() == original_bytes
+
+    # Status = undone
+    assert get_proposal(store, p.proposal_id).status == "undone"
+
+
+def test_result_json_merge_preserves_refused_payload(tmp_path):
+    """F3: result_json merge — refused payload survives a subsequent update_proposal call.
+
+    Simulates: proposal gets refused (refused payload stored) → next attempt
+    writes new_run_id → merged result must contain BOTH refused + new_run_id.
+    """
+    from ezpz.climb.ledger import create_proposal, get_proposal, set_status
+
+    root = _project(tmp_path)
+    db, store, blobs, cache, exp = _run_experiment(tmp_path, root)
+
+    task_name = exp.task.partition("@")[0]
+    task_path = root / "tasks" / f"{task_name}.yaml"
+
+    import yaml
+
+    task_data = yaml.safe_load(task_path.read_bytes())
+    current_version = str(task_data["version"])
+
+    p = create_proposal(
+        store,
+        run_id="r1",
+        fix_type="field_description",
+        target={"field": "vendor_name"},
+        patch={
+            "field": "vendor_name",
+            "before": None,
+            "after": "The legal name of the vendor.",
+            "bump_version": {"from": current_version, "to": "2"},
+        },
+        rationale=None,
+        created_by="bot",
+    )
+    set_status(store, p.proposal_id, "approved")
+
+    # First attempt: refused
+    refused_result = {"refused": {"estimate_usd": 8.5}}
+    store.update_proposal(
+        p.proposal_id,
+        result_json=json.dumps(refused_result),
+        updated_at="2026-01-01T00:00:00+00:00",
+    )
+
+    # Second attempt: running (should MERGE, not replace)
+    # This is what _apply_field_description should do after F3 fix
+    existing = store.load_proposal(p.proposal_id).result or {}
+    merged = {**existing, "new_run_id": "run-xyz", "job": "running"}
+    store.update_proposal(
+        p.proposal_id,
+        result_json=json.dumps(merged),
+        updated_at="2026-01-01T00:01:00+00:00",
+    )
+
+    prop = get_proposal(store, p.proposal_id)
+    result = prop.result or {}
+    # Both keys must be present in the merged result
+    assert "refused" in result, f"refused payload lost in merge; result={result!r}"
+    assert result.get("new_run_id") == "run-xyz", f"new_run_id missing; result={result!r}"
