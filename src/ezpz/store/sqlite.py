@@ -3,6 +3,7 @@
 Runs/results/scores/ground-truth round-trip through here. Large artifacts never live in the
 DB — only blob hashes do (see ezpz.store.blobs).
 """
+
 from __future__ import annotations
 
 import json
@@ -12,13 +13,22 @@ from pathlib import Path
 from typing import Any
 
 from ezpz.core.document import Document
-from ezpz.core.result import Cost, ErrorInfo, ExtractionResult, FieldValue, ResultStatus, Timing
+from ezpz.core.result import (
+    Cost,
+    ErrorInfo,
+    ExtractionResult,
+    FieldValue,
+    ResultStatus,
+    Timing,
+)
 from ezpz.core.run import PipelineConfig, Run, RunOptions, RunStatus
 from ezpz.core.score import FieldScore
 from ezpz.core.task import ScorerRef, Task
 from ezpz.core.values import UNPARSEABLE, CurrencyValue
 
-UNPARSEABLE_JSON = "__UNPARSEABLE__"  # storage marker for the UNPARSEABLE singleton (display only)
+UNPARSEABLE_JSON = (
+    "__UNPARSEABLE__"  # storage marker for the UNPARSEABLE singleton (display only)
+)
 
 _SCHEMA_PATH = Path(__file__).with_name("schema.sql")
 
@@ -31,8 +41,10 @@ class SqliteStore:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(self.db_path, timeout=30)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL")   # concurrent readers + one writer
-        conn.execute("PRAGMA busy_timeout=5000")  # wait instead of erroring on a brief lock
+        conn.execute("PRAGMA journal_mode=WAL")  # concurrent readers + one writer
+        conn.execute(
+            "PRAGMA busy_timeout=5000"
+        )  # wait instead of erroring on a brief lock
         return conn
 
     def init_db(self) -> None:
@@ -55,12 +67,16 @@ class SqliteStore:
                 "scorers_json, options_json, env_json, status, started_at, finished_at) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
-                    run.run_id, run.dataset_ref, run.task_ref,
+                    run.run_id,
+                    run.dataset_ref,
+                    run.task_ref,
                     json.dumps([p.model_dump() for p in run.pipelines]),
                     json.dumps([s.model_dump() for s in run.scorers]),
                     json.dumps(run.options.model_dump()),
                     json.dumps(run.env),
-                    run.status.value, run.started_at, run.finished_at,
+                    run.status.value,
+                    run.started_at,
+                    run.finished_at,
                 ),
             )
             conn.commit()
@@ -81,7 +97,9 @@ class SqliteStore:
     def load_run(self, run_id: str) -> Run:
         conn = self.connect()
         try:
-            row = conn.execute("SELECT * FROM runs WHERE run_id=?", (run_id,)).fetchone()
+            row = conn.execute(
+                "SELECT * FROM runs WHERE run_id=?", (run_id,)
+            ).fetchone()
         finally:
             conn.close()
         if row is None:
@@ -106,9 +124,16 @@ class SqliteStore:
                 "path, mime, doc_type, tags, ground_truth_path, source_path) "
                 "VALUES (?,?,?,?,?,?,?,?,?,?)",
                 (
-                    document.doc_id, name or None, version or None, document.slug, document.path,
-                    document.mime, document.doc_type, json.dumps(document.tags),
-                    document.ground_truth_path, document.source_path,
+                    document.doc_id,
+                    name or None,
+                    version or None,
+                    document.slug,
+                    document.path,
+                    document.mime,
+                    document.doc_type,
+                    json.dumps(document.tags),
+                    document.ground_truth_path,
+                    document.source_path,
                 ),
             )
             conn.commit()
@@ -135,8 +160,13 @@ class SqliteStore:
             conn.execute(
                 "INSERT OR REPLACE INTO tasks (name, version, type, schema_hash, spec_json) "
                 "VALUES (?,?,?,?,?)",
-                (task.name, task.version, task.type.value, task.schema_hash(),
-                 json.dumps(task.model_dump(mode="json"))),
+                (
+                    task.name,
+                    task.version,
+                    task.type.value,
+                    task.schema_hash(),
+                    json.dumps(task.model_dump(mode="json")),
+                ),
             )
             conn.commit()
         finally:
@@ -147,7 +177,8 @@ class SqliteStore:
         conn = self.connect()
         try:
             row = conn.execute(
-                "SELECT spec_json FROM tasks WHERE name=? AND version=?", (name, version)
+                "SELECT spec_json FROM tasks WHERE name=? AND version=?",
+                (name, version),
             ).fetchone()
         finally:
             conn.close()
@@ -165,7 +196,10 @@ class SqliteStore:
                 "raw_response_ref, latency_ms, cost_usd, cost_units, error_class, error_message, "
                 "extras_json) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
-                    run_id, result.doc_id, result.pipeline_id, result.status.value,
+                    run_id,
+                    result.doc_id,
+                    result.pipeline_id,
+                    result.status.value,
                     _fields_to_json(result.fields),
                     result.raw_response_ref,
                     result.timing.latency_ms if result.timing else None,
@@ -183,7 +217,9 @@ class SqliteStore:
     def load_results(self, run_id: str) -> list[ExtractionResult]:
         conn = self.connect()
         try:
-            rows = conn.execute("SELECT * FROM results WHERE run_id=?", (run_id,)).fetchall()
+            rows = conn.execute(
+                "SELECT * FROM results WHERE run_id=?", (run_id,)
+            ).fetchall()
         finally:
             conn.close()
         return [_row_to_result(r) for r in rows]
@@ -210,13 +246,18 @@ class SqliteStore:
     def load_scores(self, run_id: str) -> list[FieldScore]:
         conn = self.connect()
         try:
-            rows = conn.execute("SELECT * FROM scores WHERE run_id=?", (run_id,)).fetchall()
+            rows = conn.execute(
+                "SELECT * FROM scores WHERE run_id=?", (run_id,)
+            ).fetchall()
         finally:
             conn.close()
         return [
             FieldScore(
-                doc_id=r["doc_id"], pipeline_id=r["pipeline_id"], field=r["field"],
-                scorer=r["scorer"], value=r["value"],
+                doc_id=r["doc_id"],
+                pipeline_id=r["pipeline_id"],
+                field=r["field"],
+                scorer=r["scorer"],
+                value=r["value"],
                 passed=None if r["passed"] is None else bool(r["passed"]),
                 detail=json.loads(r["detail_json"]) if r["detail_json"] else {},
             )
@@ -245,6 +286,90 @@ class SqliteStore:
         finally:
             conn.close()
         return json.loads(row["fields_json"]) if row else None
+
+    # ---- proposals (hill-climbing ledger) ----
+
+    def save_proposal(self, p: Any) -> None:
+        conn = self.connect()
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO proposals "
+                "(proposal_id, run_id, triage_id, triage_kind, fix_type, target_json, patch_json, "
+                "evidence_json, rationale, status, created_by, created_at, updated_at, "
+                "before_blob, after_blob, result_json) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    p.proposal_id,
+                    p.run_id,
+                    p.triage_id,
+                    p.triage_kind,
+                    p.fix_type,
+                    json.dumps(p.target),
+                    json.dumps(p.patch),
+                    json.dumps(p.evidence) if p.evidence else None,
+                    p.rationale,
+                    p.status,
+                    p.created_by,
+                    p.created_at,
+                    p.updated_at,
+                    p.before_blob,
+                    p.after_blob,
+                    json.dumps(p.result) if p.result is not None else None,
+                ),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def load_proposal(self, proposal_id: str) -> Any:
+        conn = self.connect()
+        try:
+            row = conn.execute(
+                "SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,)
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            raise KeyError(f"proposal '{proposal_id}' not found")
+        return _row_to_proposal(row)
+
+    def load_proposals(
+        self, run_id: str | None = None, status: str | None = None
+    ) -> list[Any]:
+        clauses = []
+        params: list[Any] = []
+        if run_id is not None:
+            clauses.append("run_id=?")
+            params.append(run_id)
+        if status is not None:
+            clauses.append("status=?")
+            params.append(status)
+        where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        conn = self.connect()
+        try:
+            rows = conn.execute(
+                f"SELECT * FROM proposals{where} ORDER BY created_at", params
+            ).fetchall()
+        finally:
+            conn.close()
+        return [_row_to_proposal(r) for r in rows]
+
+    def update_proposal(self, proposal_id: str, **fields: Any) -> None:
+        """Update mutable columns: status, updated_at, before_blob, after_blob, result_json."""
+        allowed = {"status", "updated_at", "before_blob", "after_blob", "result_json"}
+        bad = set(fields) - allowed
+        if bad:
+            raise ValueError(f"update_proposal: immutable columns: {bad}")
+        if not fields:
+            return
+        sets = ", ".join(f"{k}=?" for k in fields)
+        values = list(fields.values()) + [proposal_id]
+        conn = self.connect()
+        try:
+            conn.execute(f"UPDATE proposals SET {sets} WHERE proposal_id=?", values)
+            conn.commit()
+        finally:
+            conn.close()
 
     def export(self, run_id: str) -> dict:
         """Serialize a whole run (run + results + scores) to a plain JSON-able dict."""
@@ -275,14 +400,16 @@ def _jsonable(value: Any) -> Any:
 
 
 def _fields_to_json(fields: dict[str, FieldValue]) -> str:
-    return json.dumps({
-        name: {
-            "value": _jsonable(fv.value),
-            "confidence": fv.confidence,
-            "provenance": fv.provenance.model_dump() if fv.provenance else None,
+    return json.dumps(
+        {
+            name: {
+                "value": _jsonable(fv.value),
+                "confidence": fv.confidence,
+                "provenance": fv.provenance.model_dump() if fv.provenance else None,
+            }
+            for name, fv in fields.items()
         }
-        for name, fv in fields.items()
-    })
+    )
 
 
 _SCORE_INSERT = (
@@ -294,7 +421,12 @@ _SCORE_INSERT = (
 def _score_rows(run_id: str, scores: list[FieldScore]) -> list[tuple]:
     return [
         (
-            run_id, s.doc_id, s.pipeline_id, s.field, s.scorer, s.value,
+            run_id,
+            s.doc_id,
+            s.pipeline_id,
+            s.field,
+            s.scorer,
+            s.value,
             None if s.passed is None else int(s.passed),
             json.dumps(s.detail),
         )
@@ -312,21 +444,34 @@ def _migrate(conn: sqlite3.Connection) -> None:
 
 def _row_to_document(row: sqlite3.Row) -> Document:
     return Document(
-        doc_id=row["doc_id"], slug=row["slug"], path=row["path"] or "", mime=row["mime"],
-        doc_type=row["doc_type"], tags=json.loads(row["tags"] or "[]"),
-        ground_truth_path=row["ground_truth_path"], source_path=row["source_path"],
+        doc_id=row["doc_id"],
+        slug=row["slug"],
+        path=row["path"] or "",
+        mime=row["mime"],
+        doc_type=row["doc_type"],
+        tags=json.loads(row["tags"] or "[]"),
+        ground_truth_path=row["ground_truth_path"],
+        source_path=row["source_path"],
     )
 
 
 def _row_to_run(row: sqlite3.Row) -> Run:
     return Run(
-        run_id=row["run_id"], dataset_ref=row["dataset_ref"], task_ref=row["task_ref"],
-        pipelines=[PipelineConfig.model_validate(p) for p in json.loads(row["pipelines_json"] or "[]")],
-        scorers=[ScorerRef.model_validate(s) for s in json.loads(row["scorers_json"] or "[]")],
+        run_id=row["run_id"],
+        dataset_ref=row["dataset_ref"],
+        task_ref=row["task_ref"],
+        pipelines=[
+            PipelineConfig.model_validate(p)
+            for p in json.loads(row["pipelines_json"] or "[]")
+        ],
+        scorers=[
+            ScorerRef.model_validate(s) for s in json.loads(row["scorers_json"] or "[]")
+        ],
         options=RunOptions.model_validate(json.loads(row["options_json"] or "{}")),
         env=json.loads(row["env_json"] or "{}"),
         status=RunStatus(row["status"]),
-        started_at=row["started_at"], finished_at=row["finished_at"],
+        started_at=row["started_at"],
+        finished_at=row["finished_at"],
     )
 
 
@@ -335,17 +480,56 @@ def _row_to_result(row: sqlite3.Row) -> ExtractionResult:
         name: FieldValue.model_validate(v)
         for name, v in json.loads(row["fields_json"] or "{}").items()
     }
-    error = ErrorInfo(
-        error_class=row["error_class"],
-        message=row["error_message"] if "error_message" in row.keys() else None,
-    ) if row["error_class"] else None
+    error = (
+        ErrorInfo(
+            error_class=row["error_class"],
+            message=row["error_message"] if "error_message" in row.keys() else None,
+        )
+        if row["error_class"]
+        else None
+    )
     keys = row.keys()
-    extras = json.loads(row["extras_json"]) if ("extras_json" in keys and row["extras_json"]) else {}
+    extras = (
+        json.loads(row["extras_json"])
+        if ("extras_json" in keys and row["extras_json"])
+        else {}
+    )
     return ExtractionResult(
-        doc_id=row["doc_id"], pipeline_id=row["pipeline_id"],
-        status=ResultStatus(row["status"]), fields=fields,
+        doc_id=row["doc_id"],
+        pipeline_id=row["pipeline_id"],
+        status=ResultStatus(row["status"]),
+        fields=fields,
         raw_response_ref=row["raw_response_ref"],
-        timing=Timing(latency_ms=row["latency_ms"]) if row["latency_ms"] is not None else None,
+        timing=Timing(latency_ms=row["latency_ms"])
+        if row["latency_ms"] is not None
+        else None,
         cost=Cost(usd=row["cost_usd"], units=row["cost_units"]),
-        error=error, extras=extras,
+        error=error,
+        extras=extras,
+    )
+
+
+def _row_to_proposal(row: sqlite3.Row) -> "Any":
+    """Convert a proposals row to a Proposal model (imported lazily to avoid circular deps)."""
+    from ezpz.climb.ledger import (
+        Proposal,
+    )  # late import — climb depends on store, not vice versa
+
+    return Proposal(
+        proposal_id=row["proposal_id"],
+        run_id=row["run_id"],
+        triage_id=row["triage_id"],
+        triage_kind=row["triage_kind"],
+        fix_type=row["fix_type"],
+        target=json.loads(row["target_json"]),
+        patch=json.loads(row["patch_json"]),
+        evidence=json.loads(row["evidence_json"]) if row["evidence_json"] else [],
+        rationale=row["rationale"],
+        status=row["status"],
+        created_by=row["created_by"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        before_blob=row["before_blob"],
+        after_blob=row["after_blob"],
+        result=json.loads(row["result_json"]) if row["result_json"] else None,
     )
