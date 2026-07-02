@@ -36,6 +36,7 @@ QA/RAG later) and comparing tools/models on the same cohort.
 - Validate before spending money: `ezpz validate <experiment.yaml>`
 - Run: `ezpz run examples/experiments/extend_vs_gemini_vs_llamaindex.yaml --budget-usd 5`
 - Re-score a cached run (free): `ezpz score <run_id>`  ·  Compare: `ezpz compare <a> <b>`  ·  View: `ezpz view`
+- Triage a finished run: `ezpz triage <run_id>`
 
 ## Repo map (`src/ezpz/`)
 - `core/` — contracts (Pydantic): values, document, task, result, score, run. **Load-bearing; change deliberately.**
@@ -46,12 +47,17 @@ QA/RAG later) and comparing tools/models on the same cohort.
 - `engine/` — executor (per-provider concurrency, retries, resumable), cache, cost/budget, aggregate (macro/micro, slices, CIs).
 - `store/` — SQLite (`schema.sql`) + content-addressed blob store; **tables hold blob hashes, not bytes**.
 - `config/` — `ExperimentConfig` + YAML loader (the backbone; version experiment files).
+- `climb/` — iterative improvement: `triage.py` (deterministic signals), `ledger.py` (proposals
+  state machine), `fixes.py` (apply/undo GT corrections + scorer/task YAML edits + paid re-runs),
+  `history.py` (lineage chain), `agent.py` (OpenAI chat agent — keyless core still works),
+  `tools.py` (9 read-only + create_proposal tools).
 - `cli/` — init/validate/run/score/compare/view.  ·  `ui/` — local viewer: `server.py` (stdlib HTTP,
   no deps) serves `static/index.html` (the SPA) over `data.py` view-models (read-only) — leaderboard
   (+ per-field heatmap), documents, diff, failures, analyze (+ cost×accuracy Pareto); `/api/export`
-  downloads a run, URL-synced view state. The **one** write path is `launch.py` (`POST /api/run`):
-  the budget modal re-runs an experiment, budget-gated (estimate → refuse if over cap → background
-  thread, cooperatively cancellable via `POST /api/run/cancel`), reconstructed from the stored run.
+  downloads a run, URL-synced view state. Write paths: `launch.py` (`POST /api/run`, budget-gated
+  re-run, cooperatively cancellable via `POST /api/run/cancel`); climb endpoints (`POST /api/chat`
+  drafts proposals; `/api/climb/propose|approve|reject|undo` drive the propose→approve→apply→undo
+  ledger over GT/task-YAML edits with blob snapshots).
 
 ## Conventions
 - Errors classified `transport|parse|refusal|timeout|unknown`; a failed extraction is `status=error`,

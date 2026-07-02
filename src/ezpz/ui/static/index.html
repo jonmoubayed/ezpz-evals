@@ -712,11 +712,20 @@ const App = (() => {
   }
 
   function climbPollRun(runId) {
+    // Track the last polled status so we only call render() on status transitions.
+    // This prevents climbPollRun from wiping in-progress typing in the chat textarea
+    // or cap inputs while the user is waiting on an in-flight run.
+    let _lastStatus = null;
     const tick = async () => {
       let j;
       try { j = await (await fetch('/api/run_status?run=' + encodeURIComponent(runId))).json(); }
       catch (e) { data.climbPollRid = null; render(); return; }
-      if (['running', 'starting', 'cancelling'].includes(j.status)) { render(); setTimeout(tick, 1500); return; }
+      if (['running', 'starting', 'cancelling'].includes(j.status)) {
+        // Only render on the first tick (status change from null) or if status changed
+        if (j.status !== _lastStatus) { _lastStatus = j.status; render(); }
+        setTimeout(tick, 1500);
+        return;
+      }
       data.climbPollRid = null;
       if (j.status === 'complete' || j.status === 'cancelled') {
         await loadState();
@@ -968,8 +977,16 @@ const App = (() => {
     }
 
     // Action buttons
+    // approved: same approve+reject as proposed (raise-cap-and-retry flow).
+    // Cap input pre-filled from refused estimate when present so user sees the realistic cost.
+    // approved + before_blob: disk was mutated by a launched-then-cancelled run → also show Undo.
+    const hasBeforeBlob = !!(p.before_blob);
+    const refusedEst = pResult.refused && pResult.refused.estimate_usd;
+    const capSuggest = refusedEst ? Math.ceil(refusedEst * 1.1) : capVal;
+    const effectiveCapVal = (p.status === 'approved' && refusedEst) ? capSuggest : capVal;
+
     let actionsHtml = '';
-    if (p.status === 'proposed') {
+    if (p.status === 'proposed' || p.status === 'approved') {
       if (isPaid && !capOpen) {
         actionsHtml = `
           <button onclick="App.climbOpenCap('${esc(p.proposal_id)}')" style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Approve…</button>
@@ -978,7 +995,7 @@ const App = (() => {
         actionsHtml = `
           <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
             <span style="font-size:10px; color:var(--fg3);">cap $</span>
-            <input id="climbCapIn_${esc(p.proposal_id)}" type="number" value="${capVal}" min="1" step="1" oninput="App.climbSetCap(this.value)" style="width:64px; background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:2px 6px; font-family:inherit; font-size:10px;">
+            <input id="climbCapIn_${esc(p.proposal_id)}" type="number" value="${effectiveCapVal}" min="1" step="1" oninput="App.climbSetCap(this.value)" style="width:64px; background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:2px 6px; font-family:inherit; font-size:10px;">
             <button onclick="App.climbApprovePaid('${esc(p.proposal_id)}')" style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Confirm &amp; run</button>
             <button onclick="App.climbCloseCap()" style="background:transparent; color:var(--fg3); border:1px solid var(--line); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Cancel</button>
           </div>`;
@@ -986,6 +1003,10 @@ const App = (() => {
         actionsHtml = `
           <button onclick="App.climbApproveFree('${esc(p.proposal_id)}')" style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Approve</button>
           <button onclick="App.climbReject('${esc(p.proposal_id)}')" style="background:transparent; color:var(--fg3); border:1px solid var(--line); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Reject</button>`;
+      }
+      // For approved + before_blob: ALSO show Undo (cancel/crash recovery path)
+      if (p.status === 'approved' && hasBeforeBlob) {
+        actionsHtml += `<button onclick="App.climbUndo('${esc(p.proposal_id)}')" style="background:transparent; color:var(--fg3); border:1px solid var(--line); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Undo</button>`;
       }
     } else if (p.status === 'applied') {
       actionsHtml = `<button onclick="App.climbUndo('${esc(p.proposal_id)}')" style="background:transparent; color:var(--fg3); border:1px solid var(--line); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Undo</button>`;
