@@ -591,6 +591,64 @@ def test_trim_tool_calls_pairing_invariant():
             )
 
 
+def test_trim_single_oversized_group_keeps_newest_tail():
+    """A SINGLE turn group exceeding MAX_HISTORY_MESSAGES must NOT collapse to [system].
+
+    Plausible shape: 8 rounds x several parallel tool calls in one turn. The trim must
+    keep the user message plus the NEWEST tail of the group, cutting only at API-valid
+    boundaries (never stranding a tool message or a dangling tool_calls block).
+    """
+    from ezpz.climb.agent import MAX_HISTORY_MESSAGES, _trim_history
+
+    # system + user + 24 x [assistant(tool_calls), tool] + final assistant = 53 messages
+    msgs: list[dict] = [{"role": "system", "content": "sys"}]
+    msgs.append({"role": "user", "content": "the one user turn"})
+    for i in range(24):
+        msgs.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": f"c{i}", "type": "function",
+                            "function": {"name": "get_triage_queue", "arguments": "{}"}}],
+        })
+        msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"result {i}"})
+    msgs.append({"role": "assistant", "content": "the final answer"})
+    assert len(msgs) > MAX_HISTORY_MESSAGES  # sanity: single group over cap
+
+    trimmed = _trim_history(msgs)
+
+    # Cap respected
+    assert len(trimmed) <= MAX_HISTORY_MESSAGES
+    # NOT wiped to [system] — system intact, then the user message survives
+    assert len(trimmed) > 2, f"history collapsed to {[m['role'] for m in trimmed]}"
+    assert trimmed[0]["role"] == "system"
+    assert trimmed[0]["content"] == "sys"
+    assert trimmed[1]["role"] == "user"
+    assert trimmed[1]["content"] == "the one user turn"
+    # Newest tail survives: the final assistant message is present (and last)
+    assert trimmed[-1] == {"role": "assistant", "content": "the final answer"}
+    # The newest tool block survives (cut drops the OLDEST part of the group)
+    assert any(
+        m.get("role") == "tool" and m.get("tool_call_id") == "c23" for m in trimmed
+    )
+    # Pairing invariant: every assistant(tool_calls) immediately followed by all its
+    # tool replies; and no tool message appears without its parent assistant
+    for idx, msg in enumerate(trimmed):
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            expected_ids = {tc["id"] for tc in msg["tool_calls"]}
+            tool_ids = set()
+            for m in trimmed[idx + 1:]:
+                if m.get("role") == "tool":
+                    tool_ids.add(m.get("tool_call_id"))
+                else:
+                    break
+            assert expected_ids == tool_ids
+        if msg.get("role") == "tool":
+            prev = trimmed[idx - 1]
+            assert prev.get("role") == "tool" or (
+                prev.get("role") == "assistant" and prev.get("tool_calls")
+            ), f"stranded tool message at idx {idx}"
+
+
 def test_unknown_session_id_creates_fresh(tmp_path):
     """Unknown session_id → new session (not the unknown id)."""
     from ezpz.climb.agent import ClimbAgent

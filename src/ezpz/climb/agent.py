@@ -124,12 +124,16 @@ def _trim_history(messages: list[dict]) -> list[dict]:
         elif groups:
             groups[-1].append(msg)
 
-    # Drop the oldest groups (whole-group at a time) until under the cap.
-    while groups and len(prefix) + sum(len(g) for g in groups) > MAX_HISTORY_MESSAGES:
+    # Drop the oldest groups (whole-group at a time) until under the cap —
+    # but never drop the FINAL group: it holds the current turn.
+    while len(groups) > 1 and len(prefix) + sum(len(g) for g in groups) > MAX_HISTORY_MESSAGES:
         groups.pop(0)
 
-    # If still over cap (a single oversized group remains), trim within it
-    # at the earliest API-valid boundary that brings the total under the cap.
+    # If still over cap (a single oversized group remains), trim within it:
+    # keep the user message plus the NEWEST tail of the group, cutting only at
+    # API-valid boundaries — a kept tail must start at an assistant message
+    # (never at a tool message, which would strand it from its tool_calls
+    # parent, and never mid-block, which would leave a dangling tool_calls).
     if groups and len(prefix) + sum(len(g) for g in groups) > MAX_HISTORY_MESSAGES:
         group = groups[0]
         target_group_len = MAX_HISTORY_MESSAGES - len(prefix)
@@ -137,28 +141,17 @@ def _trim_history(messages: list[dict]) -> list[dict]:
         user_msg = group[0]
         body = group[1:]  # assistant and tool messages after the initial user msg
 
-        # Find positions in body[] that are valid starting points: after a complete
-        # tool-calls block (all tool replies present) or after a final assistant msg.
-        # Starting at index 0 (the first assistant message) is always valid.
-        valid_starts = [0]
-        i = 0
-        while i < len(body):
-            msg = body[i]
-            if msg.get("role") == "assistant" and msg.get("tool_calls"):
-                # Advance past all consecutive tool-reply messages for this block.
-                j = i + 1
-                while j < len(body) and body[j].get("role") == "tool":
-                    j += 1
-                valid_starts.append(j)  # after the complete block is a valid cut
-                i = j
-            else:
-                i += 1
+        # Valid cut points cp (keep body[cp:]): any index where body[cp] is an
+        # assistant message — assistant(tool_calls) starts a complete block and
+        # keeps all its tool replies; a plain assistant is a valid start too.
+        # len(body) is the fallback (keep only the user message).
+        valid_starts = [i for i, m in enumerate(body) if m.get("role") == "assistant"]
+        valid_starts.append(len(body))
 
-        # Find the smallest cut point cp (keep body[cp:]) such that the result fits.
-        # total after cut = len(prefix) + 1 (user_msg) + len(body) - cp
+        # Smallest valid cut that fits: total = len(prefix) + 1 (user) + len(body) - cp
         min_cp_needed = len(body) - (target_group_len - 1)
-        best_cp = len(body)  # fallback: keep only the user message
-        for cp in sorted(valid_starts):
+        best_cp = len(body)
+        for cp in valid_starts:  # ascending order
             if cp >= min_cp_needed:
                 best_cp = cp
                 break
