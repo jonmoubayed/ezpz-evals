@@ -589,3 +589,161 @@ def test_apply_in_wrong_state_returns_invalid_state(tmp_path):
 
     result = apply_proposal(store, blobs, str(root), db, p.proposal_id)
     assert result["status"] == "invalid_state"
+
+
+# ---------------------------------------------------------------------------
+# Undo drift guards (review fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_gt_correction_undo_drift_returns_failed_undo_without_raising(tmp_path):
+    """Pinned GT mutated externally between apply and undo → failed_undo, no exception,
+    proposal stays 'applied', disk file untouched."""
+    from ezpz.climb.fixes import apply_proposal, undo_proposal
+    from ezpz.climb.ledger import create_proposal, get_proposal
+
+    root = _project(tmp_path)
+    db, store, blobs, cache, exp = _run_experiment(tmp_path, root)
+
+    doc = _first_doc(store)
+    dataset_name = exp.dataset.partition("@")[0]
+    gt_path = root / "datasets" / dataset_name / doc.ground_truth_path
+    gt_data = json.loads(gt_path.read_text())
+    current_invoice = gt_data["fields"]["invoice_number"]
+
+    p = create_proposal(
+        store,
+        run_id="r1",
+        fix_type="gt_correction",
+        target={"doc_id": doc.doc_id},
+        patch={
+            "doc_id": doc.doc_id,
+            "changes": [
+                {
+                    "field": "invoice_number",
+                    "before": {"state": "present", "value": current_invoice},
+                    "after": {"state": "present", "value": "INV-WRONG"},
+                }
+            ],
+        },
+        rationale=None,
+        created_by="bot",
+    )
+    assert (
+        apply_proposal(store, blobs, str(root), db, p.proposal_id)["status"]
+        == "applied"
+    )
+
+    disk_after_apply = gt_path.read_bytes()
+
+    # Externally mutate the pinned GT so it no longer matches the patch's 'after'
+    pinned = store.load_ground_truth("r1", doc.doc_id)
+    pinned["invoice_number"] = "EXTERNALLY-CHANGED"
+    store.save_ground_truth("r1", doc.doc_id, pinned)
+
+    result = undo_proposal(store, blobs, str(root), db, p.proposal_id)  # must NOT raise
+    assert result["status"] == "failed_undo", result
+    assert "drift" in result["error"]
+
+    # Proposal remains 'applied' (inspect/retry); ledger not corrupted
+    assert get_proposal(store, p.proposal_id).status == "applied"
+    # Disk file untouched by the failed undo
+    assert gt_path.read_bytes() == disk_after_apply
+
+
+def test_scorer_config_undo_drift_guard(tmp_path):
+    """YAML edited externally between apply and undo → failed_undo, nothing touched."""
+    import yaml
+
+    from ezpz.climb.fixes import apply_proposal, undo_proposal
+    from ezpz.climb.ledger import create_proposal, get_proposal
+
+    root = _project(tmp_path)
+    db, store, blobs, cache, exp = _run_experiment(tmp_path, root)
+
+    task_name = exp.task.partition("@")[0]
+    task_path = root / "tasks" / f"{task_name}.yaml"
+    task_data = yaml.safe_load(task_path.read_text())
+    vn_field = next(f for f in task_data["fields"] if f["name"] == "vendor_name")
+    current_scorers = vn_field.get("scorers")
+    current_version = str(task_data["version"])
+
+    p = create_proposal(
+        store,
+        run_id="r1",
+        fix_type="scorer_config",
+        target={"field": "vendor_name"},
+        patch={
+            "field": "vendor_name",
+            "before": current_scorers,
+            "after": [{"name": "exact"}],
+            "bump_version": {"from": current_version, "to": "2"},
+        },
+        rationale=None,
+        created_by="user",
+    )
+    assert (
+        apply_proposal(store, blobs, str(root), db, p.proposal_id)["status"]
+        == "applied"
+    )
+
+    # Externally edit the YAML: bump version to something unexpected
+    edited = yaml.safe_load(task_path.read_text())
+    edited["version"] = "99"
+    task_path.write_text(yaml.safe_dump(edited, sort_keys=False))
+    yaml_after_edit = task_path.read_bytes()
+
+    result = undo_proposal(store, blobs, str(root), db, p.proposal_id)  # must NOT raise
+    assert result["status"] == "failed_undo", result
+    assert "drift" in result["error"]
+
+    # Proposal remains 'applied'; YAML untouched by the failed undo
+    assert get_proposal(store, p.proposal_id).status == "applied"
+    assert task_path.read_bytes() == yaml_after_edit
+
+
+def test_scorer_config_apply_treats_empty_config_as_equal(tmp_path):
+    """Drift comparison must treat missing/None/{} scorer config as equal.
+
+    po_number's YAML scorers are [{name: presence}, {name: exact}] (no config keys);
+    a patch.before spelling them with explicit empty config dicts must NOT be drift.
+    """
+    from ezpz.climb.fixes import apply_proposal
+    from ezpz.climb.ledger import create_proposal
+
+    root = _project(tmp_path)
+    db, store, blobs, cache, exp = _run_experiment(tmp_path, root)
+
+    task_name = exp.task.partition("@")[0]
+    task_path = root / "tasks" / f"{task_name}.yaml"
+
+    import yaml
+
+    task_data = yaml.safe_load(task_path.read_text())
+    current_version = str(task_data["version"])
+
+    p = create_proposal(
+        store,
+        run_id="r1",
+        fix_type="scorer_config",
+        target={"field": "po_number"},
+        patch={
+            "field": "po_number",
+            # Explicit empty configs — YAML has no config keys at all
+            "before": [
+                {"name": "presence", "config": {}},
+                {"name": "exact", "config": {}},
+            ],
+            "after": [{"name": "presence"}],
+            "bump_version": {"from": current_version, "to": "2"},
+        },
+        rationale=None,
+        created_by="user",
+    )
+
+    result = apply_proposal(store, blobs, str(root), db, p.proposal_id)
+    assert result["status"] == "applied", result
+
+    updated = yaml.safe_load(task_path.read_text())
+    po_field = next(f for f in updated["fields"] if f["name"] == "po_number")
+    assert po_field["scorers"] == [{"name": "presence"}]

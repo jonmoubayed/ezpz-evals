@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import threading
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -32,8 +31,17 @@ _APPLY_ALLOWED_STATUSES = {"proposed", "approved"}
 _PAID_FIX_TYPES = {"field_description", "task_instructions", "pipeline_prompt"}
 
 
-def _now() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _norm_scorer_refs(scorers: Optional[list]) -> Optional[list]:
+    """Normalize scorer-ref dicts for drift comparison.
+
+    core/task.py's ScorerRef defaults config to {}, so YAML entries written without a
+    config key, with config: null, or with config: {} all mean the same thing.  Treat
+    them as equal wherever scorer lists are compared (apply AND undo drift guards).
+    None (no per-field override at all) stays None — distinct from an empty list.
+    """
+    if scorers is None:
+        return None
+    return [{"name": s.get("name"), "config": s.get("config") or {}} for s in scorers]
 
 
 def _disk_gt_state(fields: dict, field_name: str) -> tuple[str, Any]:
@@ -222,7 +230,7 @@ def _apply_scorer_config(
 
     current_scorers = field_entry.get("scorers")  # None if no per-field override
     expected_before = p.patch.get("before")  # None means "field had no scorer override"
-    if current_scorers != expected_before:
+    if _norm_scorer_refs(current_scorers) != _norm_scorer_refs(expected_before):
         result = {
             "error": (
                 f"drift: field '{target_field_name}' scorers are "
@@ -327,7 +335,10 @@ def undo_proposal(
 
     Returns
     -------
-    {"status": "undone" | "failed" | "busy" | "invalid_state", ...}
+    {"status": "undone" | "failed_undo" | "unsupported" | "busy" | "invalid_state", ...}
+
+    "failed_undo" leaves the proposal in "applied" (its only legal next status is
+    "undone") so the caller can inspect the reported drift and retry.
     """
     if not _APPLY_LOCK.acquire(blocking=False):
         return {"status": "busy", "proposal_id": proposal_id}
@@ -348,9 +359,13 @@ def undo_proposal(
         if p.fix_type == "scorer_config":
             return _undo_scorer_config(store, blobs, root, proposal_id, p)
 
-        result = {"error": f"undo not supported for fix_type '{p.fix_type}'"}
-        set_status(store, proposal_id, "failed", result=result)
-        return {"status": "failed", "proposal_id": proposal_id, **result}
+        # M8c: undo for paid fix types lands with their apply paths. No ledger change —
+        # "applied" only transitions to "undone", so a failed set_status here would raise.
+        return {
+            "status": "unsupported",
+            "proposal_id": proposal_id,
+            "error": f"undo for fix_type '{p.fix_type}' lands in M8c",
+        }
 
     finally:
         _APPLY_LOCK.release()
@@ -368,7 +383,13 @@ def _undo_gt_correction(
     proposal_id: str,
     p: Any,
 ) -> dict:
-    """Undo a gt_correction: restore disk file + pinned GT, then rescore."""
+    """Undo a gt_correction: restore disk file + pinned GT, then rescore.
+
+    Failure paths return {"status": "failed_undo", ...} WITHOUT changing the ledger:
+    "applied" only transitions to "undone", and the proposal must stay "applied" so
+    the caller can inspect the drift and retry.  result_json is left untouched too —
+    it carries the apply delta and the created_file flag a later retry needs.
+    """
     run = store.load_run(p.run_id)
     dataset_name = run.dataset_ref.partition("@")[0]
     doc_id = p.patch["doc_id"]
@@ -376,9 +397,11 @@ def _undo_gt_correction(
     docs = store.load_documents([doc_id])
     doc = docs.get(doc_id)
     if doc is None or not doc.ground_truth_path:
-        result = {"error": f"document '{doc_id}' not found or has no ground_truth_path"}
-        set_status(store, proposal_id, "failed", result=result)
-        return {"status": "failed", "proposal_id": proposal_id, **result}
+        return {
+            "status": "failed_undo",
+            "proposal_id": proposal_id,
+            "error": f"document '{doc_id}' not found or has no ground_truth_path",
+        }
 
     gt_path = Path(root) / "datasets" / dataset_name / doc.ground_truth_path
 
@@ -391,9 +414,11 @@ def _undo_gt_correction(
         after = GtState.model_validate(change["after"])
         ok, reason = _matches_before(current_pinned, change["field"], after)
         if not ok:
-            result = {"error": f"drift on undo: {reason}"}
-            set_status(store, proposal_id, "failed", result=result)
-            return {"status": "failed_undo", "proposal_id": proposal_id, **result}
+            return {
+                "status": "failed_undo",
+                "proposal_id": proposal_id,
+                "error": f"drift on undo: {reason}",
+            }
 
     # Restore disk file
     result_data = p.result or {}
@@ -405,9 +430,11 @@ def _undo_gt_correction(
     else:
         # Restore from blob (byte-identical)
         if p.before_blob is None:
-            result = {"error": "before_blob is None but created_file is not set"}
-            set_status(store, proposal_id, "failed", result=result)
-            return {"status": "failed", "proposal_id": proposal_id, **result}
+            return {
+                "status": "failed_undo",
+                "proposal_id": proposal_id,
+                "error": "before_blob is None but created_file is not set",
+            }
         restored_bytes = blobs.get(p.before_blob)
         gt_path.write_bytes(restored_bytes)
 
@@ -433,7 +460,13 @@ def _undo_scorer_config(
     proposal_id: str,
     p: Any,
 ) -> dict:
-    """Undo a scorer_config: restore YAML byte-identical, then rescore."""
+    """Undo a scorer_config: drift check → restore YAML byte-identical → rescore.
+
+    Failure paths return {"status": "failed_undo", ...} WITHOUT changing the ledger
+    (same rationale as _undo_gt_correction: "applied" only transitions to "undone").
+    """
+    import yaml
+
     from ezpz.config.experiment import resolve_task
 
     run = store.load_run(p.run_id)
@@ -441,9 +474,58 @@ def _undo_scorer_config(
     task_path = Path(root) / "tasks" / f"{task_name}.yaml"
 
     if p.before_blob is None:
-        result = {"error": "before_blob is None; cannot restore task YAML"}
-        set_status(store, proposal_id, "failed", result=result)
-        return {"status": "failed", "proposal_id": proposal_id, **result}
+        return {
+            "status": "failed_undo",
+            "proposal_id": proposal_id,
+            "error": "before_blob is None; cannot restore task YAML",
+        }
+
+    if not task_path.exists():
+        return {
+            "status": "failed_undo",
+            "proposal_id": proposal_id,
+            "error": f"task file not found: {task_path}",
+        }
+
+    # Drift guard: the YAML on disk must still be what apply left behind —
+    # version == bump_version.to and the field's scorers == patch.after (normalized).
+    # A manually edited YAML must not be silently overwritten.
+    task_data = yaml.safe_load(task_path.read_bytes())
+    bump = p.patch["bump_version"]
+    current_version = str(task_data.get("version", ""))
+    if current_version != str(bump["to"]):
+        return {
+            "status": "failed_undo",
+            "proposal_id": proposal_id,
+            "error": (
+                f"drift on undo: task version is '{current_version}' "
+                f"but apply left '{bump['to']}'"
+            ),
+        }
+    target_field_name = p.patch["field"]
+    field_entry = next(
+        (f for f in task_data.get("fields", []) if f.get("name") == target_field_name),
+        None,
+    )
+    if field_entry is None:
+        return {
+            "status": "failed_undo",
+            "proposal_id": proposal_id,
+            "error": (
+                f"drift on undo: field '{target_field_name}' no longer exists "
+                f"in task '{task_name}'"
+            ),
+        }
+    current_scorers = field_entry.get("scorers")
+    if _norm_scorer_refs(current_scorers) != _norm_scorer_refs(p.patch["after"]):
+        return {
+            "status": "failed_undo",
+            "proposal_id": proposal_id,
+            "error": (
+                f"drift on undo: field '{target_field_name}' scorers are "
+                f"{current_scorers!r} but apply left {p.patch['after']!r}"
+            ),
+        }
 
     # Restore YAML byte-identical from before_blob
     restored_bytes = blobs.get(p.before_blob)
