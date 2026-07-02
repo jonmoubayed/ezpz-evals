@@ -14,6 +14,23 @@ single_outlier         exactly 1 pipeline fails a cell where ≥2 others pass
 error_bucket           errored results clustered by error_class per pipeline
 normalizer_suspect     canonical forms differ but string reps match after lowercase/strip
 
+Item shape (stable — later milestones consume this)
+---------------------------------------------------
+{
+  "id": str,           # sha256 hex[:12] of f"{run_id}|{kind}|{doc_id}|{field}|{sorted pids}"
+  "kind": str,
+  "rank": float,       # affected_fieldscore_count * kind_weight
+  "affected": {"doc_id": str | None, "field": str | None, "pipeline_ids": [str]},
+  "evidence": [ {"pipeline_id": str, "gt_state": "present"|"absent"|"not_labeled", ...} ],
+  "suggested": {"fix_type": str, "target": {...}, "patch": {...}} | None,
+  "informational": True,   # OPTIONAL top-level key — present (True) ONLY on advisory
+                           # kinds with no actionable fix (currently normalizer_suspect,
+                           # whose "suggested" is None); absent on every other kind.
+                           # Consumers must use item.get("informational").
+}
+Every evidence row carries an explicit "gt_state" except error_bucket rows, which
+describe whole-result errors (no field-level GT applies).
+
 Invariants
 ----------
 - Reads ONLY canonical stored shapes (FieldScore, ExtractionResult.fields, GT dicts).
@@ -338,10 +355,15 @@ def _signal_consensus_vs_gt(
                 continue
             canonical_gt = normalize_value(raw_val, field)
 
-            # Collect each pipeline's canonical predicted value
+            # Collect each pipeline's canonical predicted value — ONLY pipelines that
+            # actually produced a prediction for this field.  Errored results store no
+            # fields, so they have no norm_pred entry; including them would let ≥2
+            # errored pipelines form a fake `None` consensus and propose nulling GT
+            # (mirrors the non-prediction guard in _signal_hallucination_on_absent).
             preds: dict[str, Any] = {
-                pid: _pred_value(norm_pred, doc_id, pid, field.name)
+                pid: norm_pred[(doc_id, pid, field.name)]
                 for pid in pipeline_ids
+                if (doc_id, pid, field.name) in norm_pred
             }
 
             # Group pipelines that predict something other than the GT
@@ -356,7 +378,7 @@ def _signal_consensus_vs_gt(
             # Find the most common wrong value
             best_pids = max(wrong_by_repr.values(), key=len)
             n_agree = len(best_pids)
-            n_total = len([pid for pid in pipeline_ids if pid in preds])
+            n_total = len(preds)
             n_disagree = n_total - n_agree
 
             if n_agree < 2 or n_agree < n_disagree:
@@ -372,6 +394,7 @@ def _signal_consensus_vs_gt(
                     "passed": preds[pid] == canonical_gt,
                 }
                 for pid in pipeline_ids
+                if pid in preds
             ]
             count = _cell_score_count(doc_id, field.name, best_pids, scores_by_cell)
             item_id = _item_id(run_id, "consensus_vs_gt", doc_id, field.name, best_pids)
@@ -598,6 +621,9 @@ def _signal_systematic_field(
             for s in scores_by_cell.get((d, field.name, pid), [])
             if not s.passed
         )
+        # Per-(pipeline, doc) rows so every row carries an explicit single gt_state
+        # ("present" | "absent"; not_labeled docs are excluded from labeled_docs).
+        # Capped at 5 docs per pipeline to keep items compact (mirrors error_bucket).
         evidence = []
         for pid in pipeline_ids:
             passes = [
@@ -605,14 +631,24 @@ def _signal_systematic_field(
                 for d in labeled_docs
                 for s in scores_by_cell.get((d, field.name, pid), [])
             ]
-            evidence.append(
-                {
-                    "pipeline_id": pid,
-                    "field": field.name,
-                    "accuracy": round(sum(passes) / len(passes), 4) if passes else None,
-                    "labeled_docs": len(labeled_docs),
-                }
-            )
+            if not passes:
+                continue  # no scored cells for this pipeline — nothing to evidence
+            accuracy = round(sum(passes) / len(passes), 4)
+            for d in labeled_docs[:5]:
+                cell_scores = scores_by_cell.get((d, field.name, pid), [])
+                if not cell_scores:
+                    continue
+                evidence.append(
+                    {
+                        "pipeline_id": pid,
+                        "field": field.name,
+                        "doc_id": d,
+                        "gt_state": _gt_state(gt_cache.get(d), field.name)[0],
+                        "passed": all(s.passed for s in cell_scores),
+                        "accuracy": accuracy,
+                        "labeled_docs": len(labeled_docs),
+                    }
+                )
 
         item_id = _item_id(run_id, "systematic_field", None, field.name, pipeline_ids)
         items.append(
@@ -677,6 +713,7 @@ def _signal_single_outlier(
             evidence = [
                 {
                     "pipeline_id": pid,
+                    "gt_state": state,
                     "passed": pid in passing,
                     "is_outlier": pid == outlier_pid,
                 }
@@ -796,6 +833,7 @@ def _signal_normalizer_suspect(
                         _pred_value(norm_pred, doc_id, pid, field.name)
                     ),
                     "expected": _display(canonical_gt),
+                    "gt_state": "present",
                     "predicted_lower": str(
                         _pred_value(norm_pred, doc_id, pid, field.name)
                     )

@@ -425,7 +425,7 @@ def triage(
     limit: int = typer.Option(50, help="max items to show"),
 ):
     """Mine a finished run's scores for suspected eval vs pipeline problems (read-only)."""
-    from ezpz.climb.triage import triage_queue
+    from ezpz.climb.triage import WEIGHT_ERROR_BUCKET, triage_queue
 
     store = SqliteStore()
     store.init_db()
@@ -453,8 +453,10 @@ def triage(
             if pred and exp:
                 ev_parts.append(f"{pid_short}: {pred[:20]} ≠ {exp[:20]}")
             elif e.get("error_class"):
+                # rank = cluster_size * WEIGHT_ERROR_BUCKET, so divide to recover count
                 ev_parts.append(
-                    f"{pid_short}: {e['error_class']} x{item['rank'] / 1.2:.0f}"
+                    f"{pid_short}: {e['error_class']} "
+                    f"x{item['rank'] / WEIGHT_ERROR_BUCKET:.0f}"
                 )
         ev_line = "; ".join(ev_parts) if ev_parts else "—"
 

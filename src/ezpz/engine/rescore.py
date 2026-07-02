@@ -14,8 +14,6 @@ Factored out of ``cli/main.py:score`` with two important semantic fixes:
 
 from __future__ import annotations
 
-from typing import Optional
-
 from ezpz.adapters.registry import get_adapter
 from ezpz.core.document import GroundTruth
 from ezpz.core.score import FieldScore
@@ -30,8 +28,8 @@ def rescore_run(
     store: SqliteStore,
     cache: RawResponseCache,
     run_id: str,
-    task_override: Optional[Task] = None,
-    only_doc_ids: Optional[set[str]] = None,
+    task_override: Task | None = None,
+    only_doc_ids: set[str] | None = None,
 ) -> dict:
     """Re-score a run's cached extractions; return before/after/per-pipeline delta.
 

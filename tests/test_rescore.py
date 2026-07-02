@@ -129,23 +129,33 @@ def test_rescore_only_doc_ids_limits_rescored_cells(tmp_path):
 
 
 def test_rescore_task_override_uses_pinned_cache_key(tmp_path):
-    """task_override changes scoring rules but still finds cache via pinned task's hash."""
+    """task_override with a DIFFERENT schema_hash still finds cache via the pinned hash.
+
+    The raws were cached under the PINNED task's schema_hash.  If the implementation
+    derived cache keys from the override's hash instead, every lookup would miss and
+    n_rescored would be 0 — so this test FAILS if the invariant is broken.
+    """
     from ezpz.engine.rescore import rescore_run
 
     store, cache, exp, _, task, _ = _harness(tmp_path)
 
-    # Create a modified task (same fields but add a new field spec doesn't affect existing cache)
-    override_task = task.model_copy(
+    # Build an override whose schema_hash genuinely differs (edited field description).
+    edited_first = task.fields[0].model_copy(
         update={
-            "fields": task.fields,  # same fields, same schema_hash? no — we need DIFFERENT hash
-            # Just pass the same task as override to verify it still finds the cache
+            "description": "EDITED: override description for cache-key invariant test"
         }
     )
-    # Pass the identical task as override — cache should still be found (using pinned hash)
+    override_task = task.model_copy(update={"fields": [edited_first, *task.fields[1:]]})
+    assert override_task.schema_hash() != task.schema_hash(), (
+        "test precondition: the override must have a different schema_hash, "
+        "otherwise this test guards nothing"
+    )
+
     result = rescore_run(store, cache, "r1", task_override=override_task)
 
     assert result["n_rescored"] > 0, (
-        "should still find cache entries when task_override provided"
+        "cache lookup must use the PINNED task's schema_hash, not the override's — "
+        "0 rescored cells means the implementation keyed the cache off the override"
     )
 
 

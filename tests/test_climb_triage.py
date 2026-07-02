@@ -184,6 +184,44 @@ def test_consensus_vs_gt_no_fire_when_minority_wrong(tmp_path):
     assert not any(i["kind"] == "consensus_vs_gt" for i in queue)
 
 
+def test_consensus_no_fire_when_only_errored_pipelines_agree(tmp_path):
+    """Two errored pipelines (no prediction at all) + one correct → NO consensus.
+
+    Regression guard: errored results store no fields, so they have no prediction for
+    the cell.  They must be EXCLUDED from consensus grouping — otherwise two errored
+    pipelines would form a fake `None` consensus and propose nulling a correct GT.
+    """
+    from ezpz.climb.triage import triage_queue
+
+    task = _task(("name", ValueType.STRING))
+    pc1, pc2, pc3 = _pc("p1"), _pc("p2"), _pc("p3")
+    p1, p2, p3 = pc1.config_hash, pc2.config_hash, pc3.config_hash
+    doc = "doc1"
+
+    _seed(
+        _store(tmp_path),
+        "run1",
+        [pc1, pc2, pc3],
+        task,
+        {doc: {"name": "Correct Corp"}},
+        [
+            _error_result(doc, p1, "transport"),
+            _error_result(doc, p2, "timeout"),
+            _result(doc, p3, {"name": "Correct Corp"}),
+        ],
+        [
+            _score(doc, p3, "name", True),
+        ],
+    )
+
+    queue = triage_queue(_store(tmp_path), "run1")
+    consensus = [i for i in queue if i["kind"] == "consensus_vs_gt"]
+    assert not consensus, (
+        "errored pipelines have no prediction and must not form a consensus; "
+        f"got {consensus}"
+    )
+
+
 def test_hallucination_on_absent_fires_when_pipelines_agree(tmp_path):
     """GT is ABSENT, two pipelines predict the same value → hallucination signal fires."""
     from ezpz.climb.triage import triage_queue
@@ -319,6 +357,10 @@ def test_systematic_field_fires_when_all_pipelines_below_half(tmp_path):
     assert item["affected"]["field"] == "ambiguous_field"
     assert item["affected"]["doc_id"] is None
     assert item["suggested"]["fix_type"] == "field_description"
+    assert item["evidence"], "systematic_field must carry evidence rows"
+    assert all(e["gt_state"] in ("present", "absent") for e in item["evidence"]), (
+        "every systematic_field evidence row must carry an explicit gt_state"
+    )
 
 
 def test_systematic_field_no_fire_below_min_docs(tmp_path):
@@ -376,6 +418,10 @@ def test_single_outlier_fires_when_one_pipeline_fails(tmp_path):
     item = outliers[0]
     assert item["affected"]["pipeline_ids"] == [p1]
     assert item["suggested"]["fix_type"] == "pipeline_prompt"
+    assert item["evidence"], "single_outlier must carry evidence rows"
+    assert all(e["gt_state"] == "present" for e in item["evidence"]), (
+        "every single_outlier evidence row must carry an explicit gt_state"
+    )
 
 
 def test_error_bucket_fires_for_error_results(tmp_path):
@@ -447,6 +493,9 @@ def test_normalizer_suspect_fires_on_canonical_case_mismatch(tmp_path):
     item = suspects[0]
     assert item.get("informational") is True
     assert item["suggested"] is None
+    assert item["evidence"] and all(
+        e["gt_state"] == "present" for e in item["evidence"]
+    ), "every normalizer_suspect evidence row must carry an explicit gt_state"
 
 
 # ---------------------------------------------------------------------------
