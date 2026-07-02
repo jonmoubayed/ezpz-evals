@@ -306,8 +306,6 @@ def _make_on_complete(db_path: str, proposal_id: str, setup_done: threading.Even
         # Wait for the caller to finish writing to disk and updating the proposal
         setup_done.wait(timeout=30.0)
         try:
-            from ezpz.climb.ledger import set_status as _set_status
-
             fresh_store = SqliteStore(db_path)
             existing = fresh_store.load_proposal(proposal_id)
             current_result: dict = existing.result or {}
@@ -319,7 +317,7 @@ def _make_on_complete(db_path: str, proposal_id: str, setup_done: threading.Even
                     "job": "complete",
                     "new_run_id": job.get("run_id"),
                 }
-                _set_status(fresh_store, proposal_id, "applied", result=merged)
+                set_status(fresh_store, proposal_id, "applied", result=merged)
 
             elif status == "failed":
                 merged = {
@@ -327,7 +325,7 @@ def _make_on_complete(db_path: str, proposal_id: str, setup_done: threading.Even
                     "job": "failed",
                     "error": job.get("error", ""),
                 }
-                _set_status(fresh_store, proposal_id, "failed", result=merged)
+                set_status(fresh_store, proposal_id, "failed", result=merged)
 
             elif status == "cancelled":
                 # Keep current status; only update result_json
@@ -468,9 +466,17 @@ def _apply_field_description(
         )
         return {"status": "error", "proposal_id": proposal_id, "error": job.get("error")}
 
-    # status == "running" — NOW write the YAML to disk and snapshot
-    assert job["status"] == "running"
+    if job["status"] != "running":
+        # Unanticipated launch status: never raise, never write to disk, ledger untouched.
+        # setup_done unblocks any started worker's on_complete so it can't stall on wait().
+        setup_done.set()
+        return {
+            "status": "error",
+            "proposal_id": proposal_id,
+            "error": f"unexpected launch status: {job['status']}",
+        }
 
+    # status == "running" — NOW write the YAML to disk and snapshot
     new_yaml_bytes = yaml.safe_dump(new_task_data, sort_keys=False).encode()
     before_blob = blobs.put(current_bytes)
     task_path.write_bytes(new_yaml_bytes)
@@ -595,9 +601,16 @@ def _apply_task_instructions(
         )
         return {"status": "error", "proposal_id": proposal_id, "error": job.get("error")}
 
-    # status == "running"
-    assert job["status"] == "running"
+    if job["status"] != "running":
+        # Unanticipated launch status: never raise, never write to disk, ledger untouched.
+        setup_done.set()
+        return {
+            "status": "error",
+            "proposal_id": proposal_id,
+            "error": f"unexpected launch status: {job['status']}",
+        }
 
+    # status == "running" — NOW write the YAML to disk and snapshot
     new_yaml_bytes = yaml.safe_dump(new_task_data, sort_keys=False).encode()
     before_blob = blobs.put(current_bytes)
     task_path.write_bytes(new_yaml_bytes)
@@ -690,9 +703,16 @@ def _apply_pipeline_prompt(
         )
         return {"status": "error", "proposal_id": proposal_id, "error": job.get("error")}
 
-    # status == "running" — no disk artifact for pipeline_prompt (blobs stay NULL)
-    assert job["status"] == "running"
+    if job["status"] != "running":
+        # Unanticipated launch status: never raise, ledger untouched.
+        setup_done.set()
+        return {
+            "status": "error",
+            "proposal_id": proposal_id,
+            "error": f"unexpected launch status: {job['status']}",
+        }
 
+    # status == "running" — no disk artifact for pipeline_prompt (blobs stay NULL)
     store.update_proposal(
         proposal_id,
         result_json=json.dumps({"new_run_id": job["run_id"], "job": "running"}),
@@ -1052,6 +1072,6 @@ def _undo_pipeline_prompt(
 ) -> dict:
     """Undo a pipeline_prompt fix: nothing on disk to restore; legal transition to 'undone'."""
     new_run_id = (p.result or {}).get("new_run_id", "")
-    note = f"yaml restored; derived run {new_run_id} remains as an immutable record"
+    note = f"no disk artifact; derived run {new_run_id} remains as an immutable record"
     set_status(store, proposal_id, "undone", result={"note": note})
     return {"status": "undone", "proposal_id": proposal_id, "note": note}

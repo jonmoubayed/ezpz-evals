@@ -107,7 +107,8 @@ def launch(
         Keep only this pipeline (identified by its SOURCE config_hash after applying overrides).
         Unknown hash → error.
     extra_env
-        Merged into the new Run's ``env`` dict after the built-ins.
+        Merged into the new Run's ``env`` dict.  The built-ins (``python``,
+        ``launched_from``) are applied last and cannot be overridden.
     on_complete
         Invoked in the worker thread after ``_JOBS`` is updated with a terminal status
         (complete / cancelled / failed).  Receives a copy of the final job dict.  Any
@@ -167,10 +168,10 @@ def launch(
     # Derive task_ref from the RESOLVED task's actual identity (bug fix: not copied from src)
     task_ref = f"{task.name}@{task.version}"
 
-    # Build env: built-ins first, then extra_env
-    env: dict[str, str] = {"python": platform.python_version(), "launched_from": source_run_id}
-    if extra_env:
-        env.update(extra_env)
+    # Build env: extra_env first, built-ins LAST so they can never be clobbered
+    env: dict[str, str] = dict(extra_env or {})
+    env["python"] = platform.python_version()
+    env["launched_from"] = source_run_id
 
     new_run = Run(
         run_id=uuid.uuid4().hex[:12], dataset_ref=src.dataset_ref, task_ref=task_ref,

@@ -196,6 +196,25 @@ def test_extra_env_set_on_new_run(tmp_path):
     assert new_run.env.get("launched_from") == "r1"
 
 
+def test_extra_env_cannot_clobber_builtins(tmp_path):
+    """extra_env must not overwrite the built-in env keys (python, launched_from)."""
+    import platform
+
+    root = _project(tmp_path)
+    db, store, *_ = _run_experiment(tmp_path, root)
+
+    job = L.launch(db, str(root), "r1", sample=0, cap=10.0,
+                   extra_env={"launched_from": "EVIL", "python": "0.0",
+                              "proposal_id": "still_works"})
+    assert job["status"] == "running", job
+    _wait(job["run_id"])
+
+    new_run = store.load_run(job["run_id"])
+    assert new_run.env.get("launched_from") == "r1"          # built-in wins
+    assert new_run.env.get("python") == platform.python_version()  # built-in wins
+    assert new_run.env.get("proposal_id") == "still_works"   # non-builtin passes through
+
+
 def test_task_ref_derived_from_resolved_task(tmp_path):
     """New run's task_ref comes from the resolved task (name@version), not from src.task_ref."""
     root = _project(tmp_path)
@@ -710,6 +729,85 @@ def test_field_description_drift_guard(tmp_path):
     assert "drift" in result.get("error", "").lower()
 
 
+def test_field_description_unexpected_launch_status(tmp_path, monkeypatch):
+    """An unanticipated launch status must not raise, stall, write YAML, or touch the ledger."""
+    from ezpz.climb.fixes import apply_proposal
+    from ezpz.climb.ledger import create_proposal, get_proposal
+
+    root = _project(tmp_path)
+    db, store, blobs, *_ = _run_experiment(tmp_path, root)
+
+    task_path = root / "tasks" / "fake_invoice.yaml"
+    original_bytes = task_path.read_bytes()
+
+    p = create_proposal(
+        store,
+        run_id="r1",
+        fix_type="field_description",
+        target={"field": "invoice_number"},
+        patch={
+            "field": "invoice_number",
+            "before": None,
+            "after": "Unexpected status test",
+            "bump_version": {"from": "1", "to": "2"},
+        },
+        rationale="unexpected launch status",
+        created_by="test",
+    )
+
+    def weird_launch(*args, **kwargs):
+        return {"status": "starting", "run_id": "weird001"}
+
+    monkeypatch.setattr("ezpz.ui.launch.launch", weird_launch)
+
+    start = time.time()
+    result = apply_proposal(store, blobs, str(root), db, p.proposal_id, cap=10.0)
+    elapsed = time.time() - start
+
+    assert result["status"] == "error"
+    assert "unexpected launch status" in result["error"]
+    assert elapsed < 5.0                                  # no 30s setup_done stall
+    assert task_path.read_bytes() == original_bytes       # YAML untouched
+    assert get_proposal(store, p.proposal_id).status == "proposed"  # ledger untouched
+
+
+def test_pipeline_prompt_unexpected_launch_status(tmp_path, monkeypatch):
+    """Same guard for pipeline_prompt: status dict, no raise, ledger untouched."""
+    from ezpz.climb.fixes import apply_proposal
+    from ezpz.climb.ledger import create_proposal, get_proposal
+
+    root = _project(tmp_path)
+    db, store, blobs, *_ = _run_experiment(tmp_path, root)
+
+    src = store.load_run("r1")
+    target_pc = src.pipelines[0]
+
+    p = create_proposal(
+        store,
+        run_id="r1",
+        fix_type="pipeline_prompt",
+        target={"pipeline_id": target_pc.config_hash},
+        patch={
+            "pipeline_id": target_pc.config_hash,
+            "config_patch": {"_weird": "status"},
+        },
+        rationale="unexpected launch status",
+        created_by="test",
+    )
+
+    monkeypatch.setattr("ezpz.ui.launch.launch",
+                        lambda *a, **k: {"status": "starting", "run_id": "weird002"})
+
+    start = time.time()
+    result = apply_proposal(store, blobs, str(root), db, p.proposal_id, cap=10.0)
+    elapsed = time.time() - start
+
+    assert result["status"] == "error"
+    assert "unexpected launch status" in result["error"]
+    assert elapsed < 5.0
+    assert get_proposal(store, p.proposal_id).status == "proposed"
+
+
 # ---------------------------------------------------------------------------
 # Deliverable 3: climb_history
 # ---------------------------------------------------------------------------
@@ -935,3 +1033,38 @@ def test_cli_run_task_ref_matches_resolved(tmp_path):
     stored_run = store.load_run(run.run_id)
     assert stored_run.task_ref == "fake_invoice@1"
     assert stored_run.task_ref != "fake_invoice@WRONG_VER"
+
+
+def test_cli_run_end_to_end_stores_resolved_task_ref(tmp_path, monkeypatch):
+    """`ezpz run` for real (Typer CliRunner, fake adapter, no network): when the experiment's
+    task ref version differs from the task YAML's version, the stored run's task_ref is the
+    RESOLVED name@version — not the stale experiment string."""
+    import json as _json
+
+    from typer.testing import CliRunner
+
+    from ezpz.cli.main import app
+    from ezpz.store.sqlite import SqliteStore
+
+    root = _project(tmp_path)
+
+    # Experiment ref says @WRONG_VER; the task YAML on disk says version "1".
+    exp_path = root / "experiments" / "fake_invoice_smoke.yaml"
+    exp_data = yaml.safe_load(exp_path.read_text())
+    exp_data["task"] = "fake_invoice@WRONG_VER"
+    stale_exp = root / "experiments" / "stale_task_ref.yaml"
+    stale_exp.write_text(yaml.safe_dump(exp_data, sort_keys=False))
+
+    # The CLI writes to .ezpz/ relative to cwd — run from inside the tmp project.
+    monkeypatch.chdir(root)
+    runner = CliRunner()
+    result = runner.invoke(app, ["run", "experiments/stale_task_ref.yaml", "--json"])
+    assert result.exit_code == 0, result.output
+
+    payload = _json.loads(result.output.strip().splitlines()[-1])
+    run_id = payload["run_id"]
+
+    store = SqliteStore(str(root / ".ezpz" / "ezpz.sqlite"))
+    stored_run = store.load_run(run_id)
+    assert stored_run.task_ref == "fake_invoice@1"          # resolved identity
+    assert stored_run.task_ref != "fake_invoice@WRONG_VER"  # not the stale ref
