@@ -739,9 +739,51 @@ const App = (() => {
   const _PAID_FIX = new Set(['field_description', 'task_instructions', 'pipeline_prompt']);
   const _SPARK_COLORS = ['var(--cor)', 'var(--ac)', 'var(--mi)', 'var(--ha)', 'var(--pa)', 'var(--fg3)'];
 
+  // A triage suggestion is directly draftable only when its patch carries the fields the
+  // ledger validator for that fix_type requires. Note-only hints ({note} / {error_class,count})
+  // would 400 on POST /api/climb/propose — those render their note text instead of a Draft button.
+  function _draftable(sugg) {
+    if (!sugg || !sugg.patch || !sugg.fix_type) return false;
+    const pt = sugg.patch;
+    switch (sugg.fix_type) {
+      case 'gt_correction':     return pt.current != null && pt.proposed != null;
+      case 'scorer_config':     return pt.field != null && pt.after != null && pt.bump_version != null;
+      case 'field_description': return pt.field != null && pt.after != null && pt.bump_version != null;
+      case 'task_instructions': return pt.after != null && pt.bump_version != null;
+      case 'pipeline_prompt':   return pt.pipeline_id != null && pt.config_patch != null;
+      default: return false;
+    }
+  }
+
   function climbKindChip(kind) {
     const s = _KIND_STYLE[kind] || { bg: 'var(--panel2)', fg: 'var(--fg3)', label: kind };
     return `<span style="font-size:8.5px; font-weight:600; letter-spacing:.04em; padding:1px 6px; border-radius:3px; background:${s.bg}; color:${s.fg}; white-space:nowrap; flex:none;">${esc(s.label || kind)}</span>`;
+  }
+
+  // Shared evidence-row renderer: triage items and (chat-drafted) proposals both carry
+  // evidence rows of the same shapes — error rows, pred/exp rows, or free-form dicts.
+  function climbEvidenceRows(evidence) {
+    return (evidence || []).map(ev => {
+      if (ev.error_class != null) {
+        return `<div style="font-size:10px; color:var(--fg3); padding:2px 0; display:flex; gap:6px; flex-wrap:wrap;">
+          <span style="color:var(--pa); flex:none;">${esc(ev.error_class)}</span>
+          <span style="color:var(--fg4); flex:none;">${esc((ev.pipeline_id || '').slice(0, 7))}</span>
+          <span style="word-break:break-word;">${esc((ev.message || '').slice(0, 80))}</span>
+        </div>`;
+      }
+      if (ev.predicted != null || ev.expected != null || ev.passed != null) {
+        const pCol = ev.passed ? 'var(--cor)' : 'var(--wr)';
+        return `<div style="display:flex; align-items:baseline; gap:6px; padding:2px 0; font-size:10px; flex-wrap:wrap;">
+          <span style="color:${pCol}; flex:none; font-weight:600;">${ev.passed ? '✓' : '✗'}</span>
+          <span style="color:var(--fg4); flex:none;">${esc((ev.pipeline_id || '').slice(0, 7))}</span>
+          ${ev.predicted != null ? `<span style="color:var(--fg3);">pred <span style="color:var(--fg);">${esc(String(ev.predicted).slice(0, 25))}</span></span>` : ''}
+          ${ev.expected != null ? `<span style="color:var(--fg3);">exp <span style="color:var(--fg2);">${esc(String(ev.expected).slice(0, 25))}</span></span>` : ''}
+          <span style="color:var(--fg4); font-size:9px;">${esc(ev.gt_state || '')}</span>
+        </div>`;
+      }
+      // Free-form dict (e.g. from chat-drafted proposals): compact key:value line
+      return `<div style="font-size:10px; color:var(--fg3); padding:2px 0; word-break:break-word;">${esc(Object.entries(ev).map(([k, v]) => `${k}: ${String(v).slice(0, 40)}`).join(' · ').slice(0, 120))}</div>`;
+    }).join('');
   }
 
   function triagePane(items) {
@@ -749,29 +791,11 @@ const App = (() => {
       const aff = item.affected || {};
       const expanded = data.climbExpanded[item.id];
       const isInfo = item.informational === true;
-      const hasSugg = item.suggested && !isInfo;
+      const canDraft = !isInfo && _draftable(item.suggested);
+      const suggNote = !canDraft && item.suggested && item.suggested.patch && item.suggested.patch.note;
       const draftErr = data.climbDraftErr[item.id];
 
-      let evidenceHtml = '';
-      if (expanded && (item.evidence || []).length) {
-        evidenceHtml = item.evidence.map(ev => {
-          if (ev.error_class != null) {
-            return `<div style="font-size:10px; color:var(--fg3); padding:2px 0; display:flex; gap:6px; flex-wrap:wrap;">
-              <span style="color:var(--pa); flex:none;">${esc(ev.error_class)}</span>
-              <span style="color:var(--fg4); flex:none;">${esc((ev.pipeline_id || '').slice(0, 7))}</span>
-              <span style="word-break:break-word;">${esc((ev.message || '').slice(0, 80))}</span>
-            </div>`;
-          }
-          const pCol = ev.passed ? 'var(--cor)' : 'var(--wr)';
-          return `<div style="display:flex; align-items:baseline; gap:6px; padding:2px 0; font-size:10px; flex-wrap:wrap;">
-            <span style="color:${pCol}; flex:none; font-weight:600;">${ev.passed ? '✓' : '✗'}</span>
-            <span style="color:var(--fg4); flex:none;">${esc((ev.pipeline_id || '').slice(0, 7))}</span>
-            ${ev.predicted != null ? `<span style="color:var(--fg3);">pred <span style="color:var(--fg);">${esc(String(ev.predicted).slice(0, 25))}</span></span>` : ''}
-            ${ev.expected != null ? `<span style="color:var(--fg3);">exp <span style="color:var(--fg2);">${esc(String(ev.expected).slice(0, 25))}</span></span>` : ''}
-            <span style="color:var(--fg4); font-size:9px;">${esc(ev.gt_state || '')}</span>
-          </div>`;
-        }).join('');
-      }
+      const evidenceHtml = (expanded && (item.evidence || []).length) ? climbEvidenceRows(item.evidence) : '';
 
       return `<div style="padding:10px 12px; border-bottom:1px solid var(--line2);">
         <div style="display:flex; align-items:center; gap:5px; margin-bottom:4px; flex-wrap:wrap;">
@@ -782,11 +806,13 @@ const App = (() => {
         <div style="font-size:11px; color:var(--fg2); margin-bottom:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">
           ${aff.doc_id ? `<span style="color:var(--fg4); font-size:9.5px;">doc</span> ${esc(aff.doc_id.slice(0, 12))}` : ''}
           ${aff.field ? ` <span style="color:var(--fg4);">·</span> <span style="color:var(--fg);">${esc(aff.field)}</span>` : ''}
+          ${(aff.pipeline_ids && aff.pipeline_ids.length) ? ` <span style="color:var(--fg4);">·</span> <span style="color:var(--fg4); font-size:9px;">${esc(aff.pipeline_ids.map(x => String(x).slice(0, 7)).join(' '))}</span>` : ''}
         </div>
         <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
           <button onclick="App.climbToggleEvidence('${esc(item.id)}')" style="background:transparent; color:var(--fg4); border:none; font-family:inherit; font-size:9.5px; cursor:pointer; padding:0;">${expanded ? '▲ hide' : `▼ evidence (${(item.evidence || []).length})`}</button>
-          ${hasSugg ? `<button onclick="App.climbDraftProposal('${esc(item.id)}')" style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:4px; font-family:inherit; font-size:9.5px; padding:2px 8px; cursor:pointer;">Draft</button>` : ''}
+          ${canDraft ? `<button onclick="App.climbDraftProposal('${esc(item.id)}')" style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:4px; font-family:inherit; font-size:9.5px; padding:2px 8px; cursor:pointer;">Draft</button>` : ''}
         </div>
+        ${suggNote ? `<div style="margin-top:4px; font-size:9.5px; color:var(--fg4); font-style:italic;">${item.suggested.fix_type ? `<span style="font-style:normal;">${climbKindChip(item.suggested.fix_type)}</span> ` : ''}${esc(suggNote)}</div>` : ''}
         ${expanded && evidenceHtml ? `<div style="margin-top:6px; padding:6px 8px; background:var(--bg); border-radius:4px; border:1px solid var(--line2); max-height:140px; overflow-y:auto;">${evidenceHtml}</div>` : ''}
         ${draftErr ? `<div style="margin-top:4px; font-size:10px; color:var(--wr);">${esc(draftErr)}</div>` : ''}
       </div>`;
@@ -970,6 +996,15 @@ const App = (() => {
       ? `<div style="margin-top:5px; font-size:10px; color:var(--wr);">Refused — estimated $${(pResult.refused.estimate_usd || 0).toFixed(2)} exceeds cap</div>`
       : '';
 
+    // Evidence toggle (chat-drafted proposals can carry evidence; keyless drafts have [])
+    const evKey = 'prop_' + p.proposal_id;
+    const evExpanded = data.climbExpanded[evKey];
+    const hasEvidence = p.evidence && p.evidence.length;
+    const evidenceHtml = hasEvidence
+      ? `<button onclick="App.climbToggleEvidence('${esc(evKey)}')" style="background:transparent; color:var(--fg4); border:none; font-family:inherit; font-size:9.5px; cursor:pointer; padding:0; margin-top:4px;">${evExpanded ? '▲ hide' : `▼ evidence (${p.evidence.length})`}</button>
+         ${evExpanded ? `<div style="margin-top:4px; padding:6px 8px; background:var(--bg); border-radius:4px; border:1px solid var(--line2); max-height:140px; overflow-y:auto;">${climbEvidenceRows(p.evidence)}</div>` : ''}`
+      : '';
+
     return `<div style="padding:10px 11px; border-bottom:1px solid var(--line2);">
       <div style="display:flex; align-items:center; gap:5px; flex-wrap:wrap; margin-bottom:4px;">
         ${climbKindChip(p.fix_type)}
@@ -980,6 +1015,7 @@ const App = (() => {
       ${(p.target && Object.keys(p.target).length) ? `<div style="font-size:10px; color:var(--fg3); margin-bottom:3px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${Object.entries(p.target).slice(0, 3).map(([k, val]) => `<span style="color:var(--fg4);">${esc(k)}</span>:${esc(String(val).slice(0, 16))}`).join(' · ')}</div>` : ''}
       ${patchHtml ? `<div style="padding:5px 7px; background:var(--bg); border-radius:3px; border:1px solid var(--line2); margin-bottom:4px;">${patchHtml}</div>` : ''}
       ${p.rationale ? `<div style="font-size:10px; color:var(--fg3); font-style:italic; margin-bottom:4px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${esc(p.rationale)}</div>` : ''}
+      ${evidenceHtml}
       ${actionsHtml ? `<div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap; margin-top:5px;">${actionsHtml}</div>` : ''}
       ${polling ? `<div style="margin-top:5px; font-size:10px; color:var(--ac);">⟳ running ${esc(data.climbPollRid.slice(0, 7))}…</div>` : ''}
       ${refusedHtml}
@@ -994,24 +1030,29 @@ const App = (() => {
 
     let html = climbTrajectory(chain, proposals);
 
-    // "Proposed" always visible
-    const proposed = byStatus['proposed'] || [];
-    html += `<div style="font-size:9.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); padding:6px 0 4px; border-top:1px solid var(--line2); margin-top:4px;">Proposed · ${proposed.length}</div>`;
-    html += proposed.length ? proposed.map(p => climbProposalCard(p)).join('') : emptyRow('no pending proposals');
+    if (!proposals.length) {
+      // Truly empty: one message, no "Proposed · 0" header
+      html += emptyRow('no proposals yet — draft one from triage or chat');
+    } else {
+      // "Proposed" always visible
+      const proposed = byStatus['proposed'] || [];
+      html += `<div style="font-size:9.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); padding:6px 0 4px; border-top:1px solid var(--line2); margin-top:4px;">Proposed · ${proposed.length}</div>`;
+      html += proposed.length ? proposed.map(p => climbProposalCard(p)).join('') : emptyRow('no pending proposals');
 
-    // Other statuses collapsible
-    for (const st of ['applied', 'approved', 'rejected', 'undone', 'failed']) {
-      const grp = byStatus[st] || [];
-      if (!grp.length) continue;
-      const open = !!(data.climbGroupOpen && data.climbGroupOpen[st]);
-      html += `<button onclick="App.climbToggleGroup('${st}')" style="display:flex; align-items:center; gap:5px; width:100%; text-align:left; background:transparent; border:none; border-top:1px solid var(--line2); padding:7px 0 4px; font-family:inherit; font-size:9.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); cursor:pointer;">${open ? '▲' : '▼'} ${esc(st)} · ${grp.length}</button>`;
-      if (open) html += grp.map(p => climbProposalCard(p)).join('');
+      // Other statuses collapsible
+      for (const st of ['applied', 'approved', 'rejected', 'undone', 'failed']) {
+        const grp = byStatus[st] || [];
+        if (!grp.length) continue;
+        const open = !!(data.climbGroupOpen && data.climbGroupOpen[st]);
+        html += `<button onclick="App.climbToggleGroup('${st}')" style="display:flex; align-items:center; gap:5px; width:100%; text-align:left; background:transparent; border:none; border-top:1px solid var(--line2); padding:7px 0 4px; font-family:inherit; font-size:9.5px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); cursor:pointer;">${open ? '▲' : '▼'} ${esc(st)} · ${grp.length}</button>`;
+        if (open) html += grp.map(p => climbProposalCard(p)).join('');
+      }
     }
 
     return `
     <div style="background:var(--panel); border:1px solid var(--line); border-radius:8px; overflow:hidden;">
       <div style="padding:10px 13px; font-size:10px; text-transform:uppercase; letter-spacing:.06em; color:var(--fg3); border-bottom:1px solid var(--line);">Proposals · ${proposals.length}</div>
-      <div style="padding:8px 12px; max-height:600px; overflow-y:auto;">${html || emptyRow('no proposals yet')}</div>
+      <div style="padding:8px 12px; max-height:600px; overflow-y:auto;">${html}</div>
     </div>`;
   }
 
@@ -1221,14 +1262,17 @@ const App = (() => {
     // ---- Climb handlers ----
     climbToggleEvidence(id) { _climbInit(); data.climbExpanded[id] = !data.climbExpanded[id]; render(); },
     climbToggleGroup(st) { _climbInit(); data.climbGroupOpen[st] = !data.climbGroupOpen[st]; render(); },
-    climbSetCap(val) { data.climbCapVal = +val; render(); },
+    // NOTE: no render() here — a re-render would destroy the focused number input on
+    // every keystroke. The browser keeps the input's live value; Confirm reads
+    // data.climbCapVal at click time.
+    climbSetCap(val) { data.climbCapVal = +val; },
     climbOpenCap(pid) { data.climbCapPid = pid; render(); },
     climbCloseCap() { data.climbCapPid = null; render(); },
     async climbDraftProposal(itemId) {
       _climbInit();
       const items = ((data.climb || {}).triage || {}).items || [];
       const item = items.find(x => x.id === itemId);
-      if (!item || !item.suggested) return;
+      if (!item || !_draftable(item.suggested)) return; // note-only hints have no Draft button
       const { fix_type, target, patch } = item.suggested;
       // gt_correction: triage patch shape is {current, proposed}; ledger expects {doc_id, changes:[{field, before, after}]}
       let proposalPatch = patch;
