@@ -246,6 +246,8 @@ def _make_handler(db_path: str, root: str) -> type[BaseHTTPRequestHandler]:
                     self._json(200, result)
                 except MissingKeyError as exc:
                     self._json(503, {"error": str(exc)})
+                except Exception as exc:
+                    self._json(502, {"error": "chat backend error: " + str(exc)})
                 return
 
             if parsed.path == "/api/climb/propose":

@@ -92,43 +92,80 @@ _LOCK = threading.Lock()
 
 
 def _trim_history(messages: list[dict]) -> list[dict]:
-    """Cap history at MAX_HISTORY_MESSAGES.
+    """Cap history at MAX_HISTORY_MESSAGES using turn-group trimming.
 
-    Drop oldest tool-role payloads first, then oldest non-system messages in
-    user+assistant chunks of 2 (dropping singles would orphan an assistant
-    reply — possibly one carrying tool_calls — at the head of the history).
-    Singles are dropped only when fewer than 2 non-system messages remain.
-    The system message (role='system') is never dropped.
+    A "turn group" is one user message plus all messages that follow until the
+    next user message (the assistant/tool exchange of that turn).  The system
+    message (role='system') is never dropped.  Oldest groups are dropped first.
+
+    If after dropping all groups except the last one the cap is still exceeded
+    (i.e. a single enormous group), messages are removed from the head of that
+    group's body at API-valid boundaries only: never split mid-tool-call-block,
+    never leave an assistant(tool_calls) message without all its tool replies.
     """
     if len(messages) <= MAX_HISTORY_MESSAGES:
         return messages
 
-    result = list(messages)
+    # Separate the system message (always kept, always first).
+    if messages and messages[0].get("role") == "system":
+        prefix = [messages[0]]
+        tail = list(messages[1:])
+    else:
+        prefix = []
+        tail = list(messages)
 
-    # Phase 1: drop oldest tool-role messages first (they're often large and less critical)
-    i = 0
-    while len(result) > MAX_HISTORY_MESSAGES and i < len(result):
-        if result[i].get("role") == "tool":
-            result.pop(i)
-            # don't advance i — next element shifted into position i
-        else:
-            i += 1
+    # Split tail into turn groups — each group starts with a user message.
+    # Non-user messages that appear before the first user message are discarded
+    # (shouldn't happen in a well-formed history, but guard defensively).
+    groups: list[list[dict]] = []
+    for msg in tail:
+        if msg.get("role") == "user":
+            groups.append([msg])
+        elif groups:
+            groups[-1].append(msg)
 
-    # Phase 2: if still over cap, drop the oldest non-system messages two at a
-    # time (user+assistant pairs) so the head of the remaining history is never
-    # an orphaned assistant / tool-call message; fall back to singles only when
-    # fewer than 2 non-system messages remain.
-    while len(result) > MAX_HISTORY_MESSAGES:
-        non_sys = [j for j, m in enumerate(result) if m.get("role") != "system"][:2]
-        if len(non_sys) == 2:
-            result.pop(non_sys[1])  # higher index first so the lower stays valid
-            result.pop(non_sys[0])
-        elif non_sys:
-            result.pop(non_sys[0])
-        else:
-            break  # only system messages remain; cannot trim further
+    # Drop the oldest groups (whole-group at a time) until under the cap.
+    while groups and len(prefix) + sum(len(g) for g in groups) > MAX_HISTORY_MESSAGES:
+        groups.pop(0)
 
-    return result
+    # If still over cap (a single oversized group remains), trim within it
+    # at the earliest API-valid boundary that brings the total under the cap.
+    if groups and len(prefix) + sum(len(g) for g in groups) > MAX_HISTORY_MESSAGES:
+        group = groups[0]
+        target_group_len = MAX_HISTORY_MESSAGES - len(prefix)
+
+        user_msg = group[0]
+        body = group[1:]  # assistant and tool messages after the initial user msg
+
+        # Find positions in body[] that are valid starting points: after a complete
+        # tool-calls block (all tool replies present) or after a final assistant msg.
+        # Starting at index 0 (the first assistant message) is always valid.
+        valid_starts = [0]
+        i = 0
+        while i < len(body):
+            msg = body[i]
+            if msg.get("role") == "assistant" and msg.get("tool_calls"):
+                # Advance past all consecutive tool-reply messages for this block.
+                j = i + 1
+                while j < len(body) and body[j].get("role") == "tool":
+                    j += 1
+                valid_starts.append(j)  # after the complete block is a valid cut
+                i = j
+            else:
+                i += 1
+
+        # Find the smallest cut point cp (keep body[cp:]) such that the result fits.
+        # total after cut = len(prefix) + 1 (user_msg) + len(body) - cp
+        min_cp_needed = len(body) - (target_group_len - 1)
+        best_cp = len(body)  # fallback: keep only the user message
+        for cp in sorted(valid_starts):
+            if cp >= min_cp_needed:
+                best_cp = cp
+                break
+
+        groups[0] = [user_msg] + body[best_cp:]
+
+    return prefix + [msg for g in groups for msg in g]
 
 
 # ---------------------------------------------------------------------------

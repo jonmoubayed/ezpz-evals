@@ -404,6 +404,43 @@ def test_http_approve_busy_path_returns_409(tmp_path):
         httpd.shutdown()
 
 
+def test_http_chat_502_on_backend_error(tmp_path, monkeypatch):
+    """POST /api/chat when agent.chat() raises an unexpected RuntimeError → 502 with error envelope.
+
+    The current handler only catches MissingKeyError (→ 503); any other exception is
+    uncaught and causes a raw connection close. After the fix a bare Exception is caught
+    and returned as 502 {"error": "chat backend error: <str(exc)>"}.
+    """
+    import ezpz.climb.agent as agent_mod
+
+    root = _project(tmp_path)
+    db, store, blobs = _run_experiment(tmp_path, root)
+
+    # Monkeypatch ClimbAgent so chat() raises RuntimeError (NOT MissingKeyError).
+    # The server does `from ezpz.climb.agent import ClimbAgent, MissingKeyError`
+    # inside the handler, which re-reads the attribute from the already-cached module.
+    class _ErrorClimbAgent:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def chat(self, *args, **kwargs):
+            raise RuntimeError("backend exploded")
+
+    monkeypatch.setattr(agent_mod, "ClimbAgent", _ErrorClimbAgent)
+
+    httpd, base = _serve(tmp_path, root, db)
+    try:
+        status, body = _post(base + "/api/chat", {"run": "r1", "message": "hello"})
+        assert status == 502, f"Expected 502 but got {status}: {body}"
+        assert "error" in body
+        assert body["error"].startswith("chat backend error: "), (
+            f"Expected 'chat backend error: ...' prefix, got: {body['error']!r}"
+        )
+        assert "backend exploded" in body["error"]
+    finally:
+        httpd.shutdown()
+
+
 def test_http_propose_invalid_patch_returns_400(tmp_path):
     """POST /api/climb/propose with invalid patch → 400."""
     root = _project(tmp_path)

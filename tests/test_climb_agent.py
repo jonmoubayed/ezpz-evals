@@ -323,7 +323,14 @@ def test_tool_result_truncation(tmp_path, monkeypatch):
 
 
 def test_history_cap_drops_tool_payloads_keeps_system(tmp_path):
-    """With >MAX_HISTORY_MESSAGES messages, oldest tool payloads are dropped; system intact."""
+    """After trimming, system message is intact and history respects the API pairing invariant.
+
+    Uses the multi-tool-round shape:
+      [user, asst(tc_a, tc_b), tool_a, tool_b, asst(tc_c), tool_c, asst_final]
+
+    The OLD phase-1 implementation FAILS the pairing invariant by dropping tool messages
+    while keeping their parent assistant(tool_calls) messages (orphaned tool_calls blocks).
+    """
     from ezpz.climb.agent import MAX_HISTORY_MESSAGES, ClimbAgent, _LOCK, _SESSIONS
 
     root = _project(tmp_path)
@@ -332,19 +339,31 @@ def test_history_cap_drops_tool_payloads_keeps_system(tmp_path):
     import uuid
     sid = uuid.uuid4().hex[:12]
 
-    # Build a history well over the cap: system + 22 user/assistant/tool triples = 67 msgs
+    # Build a history well over the cap using multi-tool-round shape.
+    # 7 turns * 7 messages/turn + 1 system = 50 seeded messages; chat adds 2 more = 52 total.
     msgs: list[dict] = [{"role": "system", "content": "You are a copilot."}]
-    for i in range(22):
+    for i in range(7):
         msgs.append({"role": "user", "content": f"user msg {i}"})
         msgs.append({
             "role": "assistant",
             "content": None,
-            "tool_calls": [{
-                "id": f"c{i}", "type": "function",
-                "function": {"name": "get_triage_queue", "arguments": "{}"},
-            }],
+            "tool_calls": [
+                {"id": f"ca{i}", "type": "function",
+                 "function": {"name": "get_triage_queue", "arguments": "{}"}},
+                {"id": f"cb{i}", "type": "function",
+                 "function": {"name": "get_failures", "arguments": "{}"}},
+            ],
         })
-        msgs.append({"role": "tool", "tool_call_id": f"c{i}", "content": f"result {i}"})
+        msgs.append({"role": "tool", "tool_call_id": f"ca{i}", "content": f"triage {i}"})
+        msgs.append({"role": "tool", "tool_call_id": f"cb{i}", "content": f"failures {i}"})
+        msgs.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": f"cc{i}", "type": "function",
+                            "function": {"name": "get_doc_detail", "arguments": "{}"}}],
+        })
+        msgs.append({"role": "tool", "tool_call_id": f"cc{i}", "content": f"doc {i}"})
+        msgs.append({"role": "assistant", "content": f"final {i}"})
 
     with _LOCK:
         _SESSIONS[sid] = {"messages": msgs, "run_id": "r1"}
@@ -358,11 +377,28 @@ def test_history_cap_drops_tool_payloads_keeps_system(tmp_path):
 
     assert session is not None
     messages = session["messages"]
-    # System message must be first and untouched
+    # (b) System message intact and first
     assert messages[0]["role"] == "system"
     assert messages[0]["content"] == "You are a copilot."
-    # History was trimmed (allow +5 for the newly added messages in this chat turn)
+    # (a) Cap respected (allow +5 for the newly added messages in this chat turn)
     assert len(messages) <= MAX_HISTORY_MESSAGES + 5
+    # (d) Message after system is always a user message
+    assert messages[1]["role"] == "user"
+    # (c) Pairing invariant: every assistant(tool_calls) immediately followed by all its tool replies
+    for idx, msg in enumerate(messages):
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            expected_ids = {tc["id"] for tc in msg["tool_calls"]}
+            remaining = messages[idx + 1:]
+            tool_ids = set()
+            for m in remaining:
+                if m.get("role") == "tool":
+                    tool_ids.add(m.get("tool_call_id"))
+                else:
+                    break
+            assert expected_ids == tool_ids, (
+                f"At idx {idx}: assistant tool_calls {expected_ids!r} not matched "
+                f"by immediately following tool messages {tool_ids!r}"
+            )
 
 
 def test_session_continuity(tmp_path):
@@ -485,37 +521,74 @@ def test_concurrent_chats_same_session_no_lost_update(tmp_path):
     assert len(messages) == 5
 
 
-def test_trim_history_pairs_no_orphaned_assistant_head():
-    """Phase-2 trim drops user+assistant chunks of 2 — the head of the remaining
-    history is never an orphaned assistant/tool-call message (odd-drop case)."""
+def test_trim_tool_calls_pairing_invariant():
+    """Turn-group trim: every assistant(tool_calls) is immediately followed by all its
+    matching tool messages — no orphaned tool_calls blocks after trimming.
+
+    Uses the multi-tool-round shape:
+      [user, asst(tc_a, tc_b), tool(tc_a), tool(tc_b), asst(tc_c), tool(tc_c), asst_final]
+
+    The OLD phase-1 implementation FAILS this invariant by dropping tool-role messages while
+    keeping their parent assistant(tool_calls) messages.
+    """
     from ezpz.climb.agent import MAX_HISTORY_MESSAGES, _trim_history
 
-    # system + 30 user/assistant pairs = 61 messages; cap 40 → 21 over (odd count).
-    # Single-message dropping would remove 21 messages, leaving an assistant at
-    # the head of the tail; pair-dropping removes 22 and keeps user-first order.
+    # 8 turns of the multi-tool-round shape: 8 * 7 + 1 sys = 57 messages (17 over cap).
     msgs: list[dict] = [{"role": "system", "content": "sys"}]
-    for i in range(30):
+    for i in range(8):
         msgs.append({"role": "user", "content": f"u{i}"})
         msgs.append({
             "role": "assistant",
             "content": None,
-            "tool_calls": [{
-                "id": f"c{i}", "type": "function",
-                "function": {"name": "get_triage_queue", "arguments": "{}"},
-            }],
+            "tool_calls": [
+                {"id": f"tc{i}a", "type": "function",
+                 "function": {"name": "get_triage_queue", "arguments": "{}"}},
+                {"id": f"tc{i}b", "type": "function",
+                 "function": {"name": "get_failures", "arguments": "{}"}},
+            ],
         })
+        msgs.append({"role": "tool", "tool_call_id": f"tc{i}a", "content": f"triage {i}"})
+        msgs.append({"role": "tool", "tool_call_id": f"tc{i}b", "content": f"failures {i}"})
+        msgs.append({
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [{"id": f"tc{i}c", "type": "function",
+                            "function": {"name": "get_doc_detail", "arguments": "{}"}}],
+        })
+        msgs.append({"role": "tool", "tool_call_id": f"tc{i}c", "content": f"doc {i}"})
+        msgs.append({"role": "assistant", "content": f"final {i}"})
 
     trimmed = _trim_history(msgs)
-    assert len(trimmed) <= MAX_HISTORY_MESSAGES
-    assert trimmed[0]["role"] == "system"
-    # First non-system message must be a user message, never an orphaned assistant
-    assert trimmed[1]["role"] == "user"
-    # Pairing preserved throughout: user/assistant alternation with no gaps
-    tail_roles = [m["role"] for m in trimmed[1:]]
-    assert all(
-        r == ("user" if i % 2 == 0 else "assistant")
-        for i, r in enumerate(tail_roles)
+
+    # (a) Cap respected
+    assert len(trimmed) <= MAX_HISTORY_MESSAGES, (
+        f"Expected <= {MAX_HISTORY_MESSAGES}, got {len(trimmed)}"
     )
+
+    # (b) System message intact and first
+    assert trimmed[0]["role"] == "system"
+    assert trimmed[0]["content"] == "sys"
+
+    # (d) Message after system is always a user message (never an orphaned assistant head)
+    assert len(trimmed) > 1
+    assert trimmed[1]["role"] == "user", f"Expected user, got {trimmed[1]['role']!r}"
+
+    # (c) Pairing invariant: every assistant(tool_calls) is immediately followed by
+    # ALL its matching tool messages (no orphaned tool_calls blocks)
+    for idx, msg in enumerate(trimmed):
+        if msg.get("role") == "assistant" and msg.get("tool_calls"):
+            expected_ids = {tc["id"] for tc in msg["tool_calls"]}
+            remaining = trimmed[idx + 1:]
+            tool_ids = set()
+            for m in remaining:
+                if m.get("role") == "tool":
+                    tool_ids.add(m.get("tool_call_id"))
+                else:
+                    break
+            assert expected_ids == tool_ids, (
+                f"At idx {idx}: assistant tool_calls {expected_ids!r} not matched "
+                f"by immediately following tool messages {tool_ids!r}"
+            )
 
 
 def test_unknown_session_id_creates_fresh(tmp_path):
