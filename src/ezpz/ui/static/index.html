@@ -978,12 +978,10 @@ const App = (() => {
 
     // Action buttons
     // approved: same approve+reject as proposed (raise-cap-and-retry flow).
-    // Cap input pre-filled from refused estimate when present so user sees the realistic cost.
+    // Cap prefill happens in climbOpenCap — it writes data.climbCapVal, the exact value
+    // climbApprovePaid submits, so displayed and authorized amounts can never diverge.
     // approved + before_blob: disk was mutated by a launched-then-cancelled run → also show Undo.
     const hasBeforeBlob = !!(p.before_blob);
-    const refusedEst = pResult.refused && pResult.refused.estimate_usd;
-    const capSuggest = refusedEst ? Math.ceil(refusedEst * 1.1) : capVal;
-    const effectiveCapVal = (p.status === 'approved' && refusedEst) ? capSuggest : capVal;
 
     let actionsHtml = '';
     if (p.status === 'proposed' || p.status === 'approved') {
@@ -995,7 +993,7 @@ const App = (() => {
         actionsHtml = `
           <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
             <span style="font-size:10px; color:var(--fg3);">cap $</span>
-            <input id="climbCapIn_${esc(p.proposal_id)}" type="number" value="${effectiveCapVal}" min="1" step="1" oninput="App.climbSetCap(this.value)" style="width:64px; background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:2px 6px; font-family:inherit; font-size:10px;">
+            <input id="climbCapIn_${esc(p.proposal_id)}" type="number" value="${capVal}" min="1" step="1" oninput="App.climbSetCap(this.value)" style="width:64px; background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:2px 6px; font-family:inherit; font-size:10px;">
             <button onclick="App.climbApprovePaid('${esc(p.proposal_id)}')" style="background:var(--acD); color:var(--acT); border:1px solid var(--acL); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Confirm &amp; run</button>
             <button onclick="App.climbCloseCap()" style="background:transparent; color:var(--fg3); border:1px solid var(--line); border-radius:4px; font-family:inherit; font-size:10px; padding:3px 9px; cursor:pointer;">Cancel</button>
           </div>`;
@@ -1287,7 +1285,20 @@ const App = (() => {
     // every keystroke. The browser keeps the input's live value; Confirm reads
     // data.climbCapVal at click time.
     climbSetCap(val) { data.climbCapVal = +val; },
-    climbOpenCap(pid) { data.climbCapPid = pid; render(); },
+    climbOpenCap(pid) {
+      data.climbCapPid = pid;
+      // Prefill the cap MODEL at open time (not just the input's display value):
+      // for an approved-but-refused proposal, suggest slightly above the refused
+      // estimate. climbApprovePaid submits data.climbCapVal, so writing it here
+      // guarantees confirm-without-typing authorizes exactly what is displayed.
+      const props = (((data.climb || {}).proposals) || {}).proposals || [];
+      const prop = props.find(x => x.proposal_id === pid);
+      const est = prop && prop.status === 'approved' && prop.result
+        && prop.result.refused && prop.result.refused.estimate_usd;
+      if (est) data.climbCapVal = Math.ceil(est * 1.1);
+      else if (data.climbCapVal == null) data.climbCapVal = state.budgetCap;
+      render();
+    },
     climbCloseCap() { data.climbCapPid = null; render(); },
     async climbDraftProposal(itemId) {
       _climbInit();

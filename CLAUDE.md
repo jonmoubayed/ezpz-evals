@@ -50,7 +50,7 @@ QA/RAG later) and comparing tools/models on the same cohort.
 - `climb/` — iterative improvement: `triage.py` (deterministic signals), `ledger.py` (proposals
   state machine), `fixes.py` (apply/undo GT corrections + scorer/task YAML edits + paid re-runs),
   `history.py` (lineage chain), `agent.py` (OpenAI chat agent — keyless core still works),
-  `tools.py` (9 read-only + create_proposal tools).
+  `tools.py` (8 read-only tools + create_proposal).
 - `cli/` — init/validate/run/score/compare/view.  ·  `ui/` — local viewer: `server.py` (stdlib HTTP,
   no deps) serves `static/index.html` (the SPA) over `data.py` view-models (read-only) — leaderboard
   (+ per-field heatmap), documents, diff, failures, analyze (+ cost×accuracy Pareto); `/api/export`

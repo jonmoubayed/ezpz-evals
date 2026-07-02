@@ -28,6 +28,26 @@ def test_static_spa_ships_with_the_package():
     assert (STATIC_DIR / "index.html").is_file()
 
 
+def test_spa_cap_prefill_syncs_the_submitted_model():
+    """Budget-control invariant: the cap editor prefill must write data.climbCapVal —
+    the exact value climbApprovePaid submits — at open time, so Confirm-without-typing
+    authorizes exactly what the input displays (no display-only prefill).
+    """
+    src = (STATIC_DIR / "index.html").read_text()
+
+    # climbOpenCap (the prefill point) must write the model Confirm reads
+    open_cap = src.split("climbOpenCap(pid)", 1)[1].split("climbCloseCap", 1)[0]
+    assert "data.climbCapVal" in open_cap, "cap prefill no longer syncs data.climbCapVal"
+
+    # the input must render that same model, not a separate display-only variable
+    cap_input = next(line for line in src.splitlines() if "climbCapIn_" in line)
+    assert 'value="${capVal}"' in cap_input, "cap input displays a value other than the model"
+
+    # and Confirm must still read the model
+    approve = src.split("async climbApprovePaid(pid)", 1)[1].split("},", 1)[0]
+    assert "data.climbCapVal" in approve
+
+
 def _serve(tmp_path):
     db = str(tmp_path / "db.sqlite")
     store = SqliteStore(db)
