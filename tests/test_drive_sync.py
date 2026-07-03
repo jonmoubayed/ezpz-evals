@@ -444,3 +444,58 @@ def test_push_docs_only_dataset_without_gt_dir(tmp_path):
     assert s["pushed"] == [] and s["pushed_new"] == [] and s["refused_drift"] == []
     assert s["export_uploaded"] == "ezpz-export-x.json"
     assert ("fld-ezpz-exports", "ezpz-export-x.json") in drive.uploads
+
+
+# ---------------------------------------------------------------------------
+# CLI tests (Task 5) — monkeypatch _drive_client; no auth/network
+# ---------------------------------------------------------------------------
+
+from typer.testing import CliRunner  # noqa: E402
+
+from ezpz.cli.main import app as cli_app  # noqa: E402
+
+
+def _patch_client(monkeypatch, drive):
+    import ezpz.cli.main as cli_mod
+    monkeypatch.setattr(cli_mod, "_drive_client", lambda: drive)
+
+
+def test_cli_drive_pull_and_status(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    drive = _fake()
+    _patch_client(monkeypatch, drive)
+    runner = CliRunner()
+    r = runner.invoke(cli_app, ["drive", "pull", "root1"])
+    assert r.exit_code == 0, r.output
+    assert (tmp_path / "datasets/invoices_v1/manifest.jsonl").exists()
+    assert "new" in r.output and "ignored" in r.output
+
+    r2 = runner.invoke(cli_app, ["drive", "status"])   # single-dataset default
+    assert r2.exit_code == 0, r2.output
+    assert "in_sync" in r2.output
+
+
+def test_cli_drive_push_refusal_exits_nonzero(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    drive = _fake()
+    _patch_client(monkeypatch, drive)
+    runner = CliRunner()
+    assert runner.invoke(cli_app, ["drive", "pull", "root1"]).exit_code == 0
+    gt = tmp_path / "datasets/invoices_v1/ground_truth/inv-001.json"
+    gt.write_bytes(b'{"fields": {"invoice_number": "MINE"}}')
+    drive.tree["ground_truth/inv-001.json"] = b'{"fields": {"invoice_number": "THEIRS"}}'
+    r = runner.invoke(cli_app, ["drive", "push"])
+    assert r.exit_code == 1
+    assert "refused" in r.output and "re-pull" in r.output
+
+
+def test_cli_drive_dataset_default_ambiguous_errors(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    _patch_client(monkeypatch, _fake())
+    for name in ("a", "b"):
+        d = tmp_path / "datasets" / name
+        d.mkdir(parents=True)
+        (d / ".drive.json").write_text('{"folder_id": "x", "files": {}}')
+    r = CliRunner().invoke(cli_app, ["drive", "status"])
+    assert r.exit_code == 1
+    assert "a" in r.output and "b" in r.output  # lists the candidates

@@ -120,6 +120,49 @@ ezpz run     examples/experiments/earnings_cascade.yaml   # haiku-only vs sonnet
 ezpz analyze <run_id>                                      # escalation rate + confidence calibration
 ```
 
+## Google Drive sync
+
+Pull a shared Drive folder into a local dataset, push GT annotations back, and check three-way status — all without touching the eval core.
+
+**Install the extra and set up credentials:**
+
+```
+pip install -e ".[gdrive]"
+```
+
+Create an **OAuth Desktop** client in [Google Cloud Console](https://console.cloud.google.com/) (APIs & Services → Credentials → OAuth client ID → Desktop app), download the JSON, and export its path:
+
+```
+export EZPZ_GDRIVE_CREDENTIALS=/path/to/client_secret.json
+```
+
+The first `pull` opens a browser to authorize; the token is cached in `~/.ezpz/gdrive_token.json` (mode 0600). The required scope is `https://www.googleapis.com/auth/drive` (full Drive access — needed to read Shared Drives).
+
+**Folder layout expected in Drive:**
+
+```
+<your-folder>/
+  docs/            ← source documents (any MIME)
+  ground_truth/    ← <stem>.json labels (matched by filename stem to docs/)
+```
+
+Files outside `docs/` and `ground_truth/` are silently ignored.
+
+**The three commands:**
+
+```
+# Materialize a Drive folder into datasets/<name>/
+ezpz drive pull <folder-id-or-url>
+
+# Upload locally-modified GT; optionally attach a run export
+ezpz drive push [--run <run_id>]
+
+# Three-way status: in_sync | local_modified | remote_changed | conflict | remote_new
+ezpz drive status
+```
+
+`push` performs a **per-file drift check**: if a teammate changed a GT file on Drive since your last pull, your local edit is refused and you're asked to re-pull first — your copy is never silently clobbered. `--dataset` selects a specific dataset when you have more than one in `datasets/`.
+
 ## CI regression gating
 
 `run` prints a pre-run cost estimate, emits machine-readable output, and returns meaningful exit
