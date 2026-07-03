@@ -87,16 +87,19 @@ index.json                # push log: {name, version, pusher, timestamp}
 
 ## Configuration & secrets
 
-A `[data]` section in a committed `ezpz.toml` at the repo root (it contains no
-secrets, so it is safe to check in):
+A `data:` section in a committed `ezpz.yaml` at the repo root (it contains no
+secrets, so it is safe to check in). YAML — not TOML — keeps the file
+consistent with the project's existing config format and avoids a `tomllib`
+dependency below the 3.11 floor (the package targets Python >=3.10):
 
-```toml
-[data]
-endpoint = "https://<account>.r2.cloudflarestorage.com"   # plaintext, not secret
-bucket = "ezpz-datasets"                                   # plaintext, not secret
-access_key_env = "EZPZ_DATA_ACCESS_KEY"                    # env-var NAMES only
-secret_key_env = "EZPZ_DATA_SECRET_KEY"
-passphrase_env = "EZPZ_DATA_PASSPHRASE"
+```yaml
+data:
+  endpoint: "https://<account>.r2.cloudflarestorage.com"   # plaintext, not secret
+  bucket: "ezpz-datasets"                                   # plaintext, not secret
+  region: "auto"
+  access_key_env: "EZPZ_DATA_ACCESS_KEY"                    # env-var NAMES only
+  secret_key_env: "EZPZ_DATA_SECRET_KEY"
+  passphrase_env: "EZPZ_DATA_PASSPHRASE"
 ```
 
 - Secrets follow the existing `api_key_env` convention: config names the env
