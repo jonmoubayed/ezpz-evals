@@ -56,3 +56,23 @@ CREATE TABLE IF NOT EXISTS ground_truth (
 CREATE TABLE IF NOT EXISTS extraction_cache (
     cache_key TEXT PRIMARY KEY, blob_hash TEXT, doc_id TEXT, pipeline_id TEXT, created_at TEXT
 );
+
+-- Hill-climbing proposals ledger (M8b). Proposals reference a run diagnosis and carry a
+-- structured patch; apply/undo are audit-logged via status transitions + blob snapshots.
+CREATE TABLE IF NOT EXISTS proposals (
+    proposal_id TEXT PRIMARY KEY,          -- uuid4 hex[:12]
+    run_id      TEXT NOT NULL,             -- run this was diagnosed on
+    triage_id   TEXT,                      -- stable triage-item id (NULL = manual)
+    triage_kind TEXT,
+    fix_type    TEXT NOT NULL,             -- gt_correction | scorer_config | field_description
+                                           --   | task_instructions | pipeline_prompt
+    target_json TEXT NOT NULL,             -- {doc_id?, field?, pipeline_id?, file?}
+    patch_json  TEXT NOT NULL,             -- fix_type-specific structured patch
+    evidence_json TEXT,
+    rationale   TEXT,
+    status      TEXT NOT NULL DEFAULT 'proposed',  -- proposed|approved|applied|rejected|undone|failed
+    created_by  TEXT NOT NULL,             -- 'bot' | 'user'
+    created_at  TEXT NOT NULL, updated_at TEXT,
+    before_blob TEXT, after_blob TEXT,     -- BlobStore hashes: whole-file snapshots
+    result_json TEXT                       -- {delta:{...}, new_run_id?, refused?, error?}
+);

@@ -512,6 +512,7 @@ def failure_rows(store: SqliteStore, run_id: str) -> dict:
         gt = gt_for(s.doc_id)
         d = docs.get(s.doc_id)
         rows.append({
+            "doc_id": s.doc_id,
             "doc": (d.slug if d else None) or s.doc_id[:12],
             "field": s.field,
             "pipe": labels.get(s.pipeline_id, s.pipeline_id[:8]),

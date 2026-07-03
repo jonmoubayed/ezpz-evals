@@ -3,6 +3,7 @@
 
 Machine-readable output + exit codes make `run` usable in CI for regression gating
 (fail the build if holdout accuracy drops > X vs a baseline run)."""
+
 from __future__ import annotations
 
 import json
@@ -20,19 +21,25 @@ from ezpz.adapters import registry as adapter_registry
 from ezpz.adapters.registry import get_adapter
 from ezpz.config.dotenv import load_dotenv
 from ezpz.config.experiment import ExperimentConfig, resolve_dataset, resolve_task
-from ezpz.core.document import GroundTruth
 from ezpz.core.result import ResultStatus
 from ezpz.core.run import Run, RunStatus
-from ezpz.engine.aggregate import calibration, extras_rate, paired_compare, pipeline_summary
-from ezpz.engine.cache import RawResponseCache, cache_key
+from ezpz.engine.aggregate import (
+    calibration,
+    extras_rate,
+    paired_compare,
+    pipeline_summary,
+)
+from ezpz.engine.cache import RawResponseCache
 from ezpz.engine.cost import estimate_cost
-from ezpz.engine.executor import Executor, normalize_mapped, score_fields
+from ezpz.engine.executor import Executor
 from ezpz.plugins import import_modules, load_plugins
 from ezpz.scorers import registry as scorer_registry
 from ezpz.store.blobs import BlobStore
 from ezpz.store.sqlite import SqliteStore
 
-app = typer.Typer(add_completion=False, help="ezpz evals — local document-pipeline eval harness")
+app = typer.Typer(
+    add_completion=False, help="ezpz evals — local document-pipeline eval harness"
+)
 
 
 @app.callback()
@@ -56,7 +63,16 @@ def _print_matrix(run: Run, scores, results) -> None:
     summary = pipeline_summary(scores, results)
     table = Table(title=f"results — {run.dataset_ref}  x  {run.task_ref}")
     table.add_column("pipeline")
-    for col in ("accuracy (95% CI)", "macro", "halluc", "missed", "fields", "errors", "cost $", "latency ms"):
+    for col in (
+        "accuracy (95% CI)",
+        "macro",
+        "halluc",
+        "missed",
+        "fields",
+        "errors",
+        "cost $",
+        "latency ms",
+    ):
         table.add_column(col, justify="right")
     for pc in run.pipelines:
         s = summary.get(pc.config_hash, {})
@@ -81,7 +97,9 @@ def _print_errors(run: Run, results, store: SqliteStore) -> None:
     if not errored:
         return
     docs = store.load_documents([r.doc_id for r in errored])
-    labels = {pc.config_hash: (pc.config.get("label") or pc.adapter) for pc in run.pipelines}
+    labels = {
+        pc.config_hash: (pc.config.get("label") or pc.adapter) for pc in run.pipelines
+    }
     rprint(f"[red]{len(errored)} cell(s) errored:[/red]")
     for r in errored:
         doc = docs.get(r.doc_id)
@@ -93,7 +111,9 @@ def _print_errors(run: Run, results, store: SqliteStore) -> None:
 
 
 @app.command()
-def init(path: str = typer.Argument(".", help="directory to scaffold the eval project in")):
+def init(
+    path: str = typer.Argument(".", help="directory to scaffold the eval project in"),
+):
     """Scaffold an eval project: experiments/ datasets/ tasks/, a runnable no-key example, and a
     custom-adapter template for evaluating your own app. Never overwrites existing files."""
     root = Path(path)
@@ -112,8 +132,12 @@ def init(path: str = typer.Argument(".", help="directory to scaffold the eval pr
         rprint(f"[dim]· exists, skipped {rel}[/dim]")
     prefix = "" if path == "." else f"cd {path} && "
     rprint("\n[bold]Next:[/bold]")
-    rprint(f"  {prefix}ezpz run experiments/example.yaml   [dim]# runs with no API key[/dim]")
-    rprint("  See experiments/example.yaml for how to plug in a real tool or your own app.")
+    rprint(
+        f"  {prefix}ezpz run experiments/example.yaml   [dim]# runs with no API key[/dim]"
+    )
+    rprint(
+        "  See experiments/example.yaml for how to plug in a real tool or your own app."
+    )
 
 
 @app.command()
@@ -130,7 +154,9 @@ def validate(experiment: str):
     root = str(Path(experiment).resolve().parent.parent)
 
     try:
-        import_modules(exp.plugins)  # so custom adapters/scorers are registered before the checks
+        import_modules(
+            exp.plugins
+        )  # so custom adapters/scorers are registered before the checks
     except Exception as e:
         errors.append(f"plugin module import failed: {e}")
 
@@ -155,13 +181,18 @@ def validate(experiment: str):
     scorers = set(scorer_registry.available())
     if task is not None:
         for f in task.fields:
-            for s in (f.scorers or exp.scorers):
+            for s in f.scorers or exp.scorers:
                 if s.name not in scorers:
                     errors.append(f"field '{f.name}': unknown scorer '{s.name}'")
     if dataset is not None:
         for doc in dataset.documents:
-            if doc.ground_truth_path and not (Path(dataset.root) / doc.ground_truth_path).exists():
-                warnings.append(f"doc '{doc.slug or doc.doc_id}': ground-truth file missing")
+            if (
+                doc.ground_truth_path
+                and not (Path(dataset.root) / doc.ground_truth_path).exists()
+            ):
+                warnings.append(
+                    f"doc '{doc.slug or doc.doc_id}': ground-truth file missing"
+                )
 
     for w in warnings:
         rprint(f"[yellow]⚠ {w}[/yellow]")
@@ -176,7 +207,10 @@ def validate(experiment: str):
 
 
 @app.command()
-def export(run_id: str, out: str = typer.Option(None, help="output .json file; default = stdout")):
+def export(
+    run_id: str,
+    out: str = typer.Option(None, help="output .json file; default = stdout"),
+):
     """Export a run (run + results + scores) as JSON for offline analysis / archival."""
     store = SqliteStore()
     store.init_db()
@@ -191,44 +225,69 @@ def export(run_id: str, out: str = typer.Option(None, help="output .json file; d
 @app.command()
 def run(
     experiment: str,
-    budget_usd: float = typer.Option(None, help="hard cap; refuse if estimate exceeds, stop-early if actuals do"),
+    budget_usd: float = typer.Option(
+        None, help="hard cap; refuse if estimate exceeds, stop-early if actuals do"
+    ),
     sample: int = typer.Option(None, help="run on N docs for fast iteration"),
     force_refresh: bool = typer.Option(False, help="bypass extraction cache"),
-    json_out: bool = typer.Option(False, "--json", help="machine-readable summary to stdout (for CI)"),
-    fail_under: float = typer.Option(None, help="exit 2 if any pipeline's accuracy < this (CI gate)"),
+    json_out: bool = typer.Option(
+        False, "--json", help="machine-readable summary to stdout (for CI)"
+    ),
+    fail_under: float = typer.Option(
+        None, help="exit 2 if any pipeline's accuracy < this (CI gate)"
+    ),
 ):
     """Execute an experiment config (dataset x pipelines x task x scorers)."""
     exp = ExperimentConfig.load_yaml(experiment)
-    import_modules(exp.plugins)  # custom adapter/scorer modules declared by the experiment
+    import_modules(
+        exp.plugins
+    )  # custom adapter/scorer modules declared by the experiment
     root = str(Path(experiment).resolve().parent.parent)
     dataset = resolve_dataset(root, exp.dataset)
     task = resolve_task(root, exp.task)
     if sample:
         dataset = dataset.sample(sample)
 
-    options = exp.options.model_copy(update={
-        "force_refresh": force_refresh or exp.options.force_refresh,  # CLI flag enables; never disables YAML
-        "budget_usd": budget_usd if budget_usd is not None else exp.options.budget_usd,
-    })
+    options = exp.options.model_copy(
+        update={
+            "force_refresh": force_refresh
+            or exp.options.force_refresh,  # CLI flag enables; never disables YAML
+            "budget_usd": budget_usd
+            if budget_usd is not None
+            else exp.options.budget_usd,
+        }
+    )
     store, cache = _store_and_cache()
     pipelines = [get_adapter(pc.adapter)(pc) for pc in exp.pipelines]
     run_obj = Run(
-        run_id=uuid.uuid4().hex[:12], dataset_ref=exp.dataset, task_ref=exp.task,
-        pipelines=exp.pipelines, scorers=exp.scorers, options=options,
-        env={"python": platform.python_version()}, status=RunStatus.RUNNING, started_at=_now(),
+        run_id=uuid.uuid4().hex[:12],
+        dataset_ref=exp.dataset,
+        task_ref=f"{task.name}@{task.version}",
+        pipelines=exp.pipelines,
+        scorers=exp.scorers,
+        options=options,
+        env={"python": platform.python_version()},
+        status=RunStatus.RUNNING,
+        started_at=_now(),
     )
 
     # Pre-run estimate + budget refusal (don't start a run we can't afford).
     est = estimate_cost(run_obj, dataset, cache, task.schema_hash())
     if not json_out:
-        rprint(f"estimate: [bold]${est['estimate_usd']:.4f}[/bold] "
-               f"({est['uncached_cells']} uncached, {est['cached_cells']} cached cells)")
+        rprint(
+            f"estimate: [bold]${est['estimate_usd']:.4f}[/bold] "
+            f"({est['uncached_cells']} uncached, {est['cached_cells']} cached cells)"
+        )
     if options.budget_usd is not None and est["estimate_usd"] > options.budget_usd:
-        rprint(f"[red]refusing to run:[/red] estimate ${est['estimate_usd']:.4f} "
-               f"exceeds budget ${options.budget_usd:.2f}")
+        rprint(
+            f"[red]refusing to run:[/red] estimate ${est['estimate_usd']:.4f} "
+            f"exceeds budget ${options.budget_usd:.2f}"
+        )
         raise typer.Exit(1)
 
-    Executor(store, cache, options.budget_usd).run(run_obj, dataset, task, pipelines, exp.scorers)
+    Executor(store, cache, options.budget_usd).run(
+        run_obj, dataset, task, pipelines, exp.scorers
+    )
 
     run_loaded = store.load_run(run_obj.run_id)
     scores = store.load_scores(run_obj.run_id)
@@ -236,13 +295,21 @@ def run(
     summary = pipeline_summary(scores, results)
     if json_out:
         errored = [
-            {"doc_id": r.doc_id, "pipeline_id": r.pipeline_id,
-             "error_class": r.error.error_class if r.error else None,
-             "message": r.error.message if r.error else None}
-            for r in results if r.status is ResultStatus.ERROR
+            {
+                "doc_id": r.doc_id,
+                "pipeline_id": r.pipeline_id,
+                "error_class": r.error.error_class if r.error else None,
+                "message": r.error.message if r.error else None,
+            }
+            for r in results
+            if r.status is ResultStatus.ERROR
         ]
-        print(json.dumps(
-            {"run_id": run_obj.run_id, "summary": summary, "errors": errored}, default=str))
+        print(
+            json.dumps(
+                {"run_id": run_obj.run_id, "summary": summary, "errors": errored},
+                default=str,
+            )
+        )
     else:
         _print_matrix(run_loaded, scores, results)
         _print_errors(run_loaded, results, store)
@@ -252,38 +319,31 @@ def run(
         low = [pid for pid, s in summary.items() if s.get("accuracy", 0.0) < fail_under]
         if low:
             if not json_out:
-                rprint(f"[red]CI gate failed:[/red] {len(low)} pipeline(s) below {fail_under:.0%}")
+                rprint(
+                    f"[red]CI gate failed:[/red] {len(low)} pipeline(s) below {fail_under:.0%}"
+                )
             raise typer.Exit(2)
 
 
 @app.command()
 def score(run_id: str):
-    """Re-score an existing run's CACHED extractions with current scorers. Fast and free."""
-    store = SqliteStore()
-    store.init_db()
-    cache = RawResponseCache(store, BlobStore())
+    """Re-score an existing run's CACHED extractions with current scorers. Fast and free.
 
+    Merge-preserves: scores for cells whose raw is not in the cache are KEPT rather than
+    dropped (the old behaviour silently lost them — this version fixes that bug).
+    """
+    from ezpz.engine.rescore import rescore_run
+
+    store, cache = _store_and_cache()
+    delta = rescore_run(store, cache, run_id)
     run_obj = store.load_run(run_id)
-    task = store.load_task(run_obj.task_ref)
-    schema_hash = task.schema_hash()
-    pipelines = {pc.config_hash: get_adapter(pc.adapter)(pc) for pc in run_obj.pipelines}
-
-    new_scores = []
-    for r in store.load_results(run_id):
-        pipeline = pipelines.get(r.pipeline_id)
-        if pipeline is None:
-            continue
-        cached = cache.get(cache_key(r.doc_id, r.pipeline_id, schema_hash))
-        if cached is None:
-            continue  # no cached raw -> nothing to re-derive (would need a re-run)
-        gt_fields = store.load_ground_truth(run_id, r.doc_id)
-        gt = GroundTruth(doc_id=r.doc_id, fields=gt_fields) if gt_fields is not None else None
-        norm = normalize_mapped(pipeline.map(cached["raw"], task), task)
-        new_scores.extend(score_fields(norm, gt, task, run_obj.scorers, r.doc_id, r.pipeline_id))
-
-    store.replace_scores(run_id, new_scores)
-    _print_matrix(run_obj, store.load_scores(run_id), store.load_results(run_id))
-    rprint(f"[green]re-scored:[/green] {run_id}  ({len(new_scores)} field-scores, no extraction)")
+    final_scores = store.load_scores(run_id)
+    _print_matrix(run_obj, final_scores, store.load_results(run_id))
+    rprint(
+        f"[green]re-scored:[/green] {run_id}  "
+        f"({delta['n_rescored']} cell(s) rescored, {len(final_scores)} field-scores total, "
+        f"no extraction; merge-preserve)"
+    )
 
 
 @app.command()
@@ -305,7 +365,8 @@ def compare(run_a: str, run_b: str):
             [s for s in b_scores if s.pipeline_id == pid],
         )
         verdict = (
-            "within noise" if res["within_noise"]
+            "within noise"
+            if res["within_noise"]
             else ("A better" if res["mean_delta"] > 0 else "B better")
         )
         table.add_row(
@@ -327,9 +388,15 @@ def analyze(run_id: str):
     run = store.load_run(run_id)
     scores = store.load_scores(run_id)
     results = store.load_results(run_id)
-    flags = sorted({
-        k for r in results if r.extras for k, v in r.extras.items() if isinstance(v, bool)
-    })
+    flags = sorted(
+        {
+            k
+            for r in results
+            if r.extras
+            for k, v in r.extras.items()
+            if isinstance(v, bool)
+        }
+    )
     table = Table(title=f"analysis — {run_id}")
     table.add_column("pipeline")
     for col in ("overall acc", "acc @ top-50% conf", *flags):
@@ -340,8 +407,11 @@ def analyze(run_id: str):
         pr = [r for r in results if r.pipeline_id == pid]
         cal = calibration([s for s in scores if s.pipeline_id == pid], pr)
         row = [f"{label} [dim]({pc.adapter})[/dim]"]
-        row += ([f"{cal['overall_accuracy']:.0%}", f"{cal['accuracy_at_auto']:.0%}"]
-                if cal.get("n") else ["—", "—"])
+        row += (
+            [f"{cal['overall_accuracy']:.0%}", f"{cal['accuracy_at_auto']:.0%}"]
+            if cal.get("n")
+            else ["—", "—"]
+        )
         for k in flags:
             rate = extras_rate(pr, k)
             row.append(f"{rate:.0%}" if rate is not None else "—")
@@ -350,11 +420,78 @@ def analyze(run_id: str):
 
 
 @app.command()
+def triage(
+    run_id: str,
+    limit: int = typer.Option(50, help="max items to show"),
+):
+    """Mine a finished run's scores for suspected eval vs pipeline problems (read-only)."""
+    from ezpz.climb.triage import WEIGHT_ERROR_BUCKET, triage_queue
+
+    store = SqliteStore()
+    store.init_db()
+    queue = triage_queue(store, run_id, limit=limit)
+
+    table = Table(title=f"triage — {run_id}")
+    table.add_column("rank", justify="right")
+    table.add_column("kind")
+    table.add_column("doc", no_wrap=True)
+    table.add_column("field", no_wrap=True)
+    table.add_column("pipes", justify="right")
+    table.add_column("fix")
+    table.add_column("evidence", overflow="fold")
+
+    for item in queue:
+        aff = item["affected"]
+        sugg = item.get("suggested") or {}
+        ev = item.get("evidence", [])
+        # Compact one-line evidence summary
+        ev_parts = []
+        for e in ev[:2]:
+            pid_short = (e.get("pipeline_id") or "")[:8]
+            pred = e.get("predicted", "?")
+            exp = e.get("expected", "?")
+            if pred and exp:
+                ev_parts.append(f"{pid_short}: {pred[:20]} ≠ {exp[:20]}")
+            elif e.get("error_class"):
+                # rank = cluster_size * WEIGHT_ERROR_BUCKET, so divide to recover count
+                ev_parts.append(
+                    f"{pid_short}: {e['error_class']} "
+                    f"x{item['rank'] / WEIGHT_ERROR_BUCKET:.0f}"
+                )
+        ev_line = "; ".join(ev_parts) if ev_parts else "—"
+
+        fix = sugg.get("fix_type") or (
+            "informational" if item.get("informational") else "—"
+        )
+        table.add_row(
+            f"{item['rank']:.1f}",
+            item["kind"],
+            (aff["doc_id"] or "—")[:16],
+            aff["field"] or "—",
+            str(len(aff["pipeline_ids"])),
+            fix,
+            ev_line,
+        )
+
+    rprint(table)
+    if not queue:
+        rprint(
+            "[dim]no triage items — run is clean or too small (< 3 labeled docs)[/dim]"
+        )
+    else:
+        rprint(
+            f"[dim]{len(queue)} item(s) — run each fix, then re-score with [bold]ezpz score {run_id}[/bold][/dim]"
+        )
+
+
+@app.command()
 def view(
     db: str = typer.Option(".ezpz/ezpz.sqlite", help="SQLite DB to view"),
     port: int = typer.Option(8501, help="port for the local viewer server"),
     host: str = typer.Option("127.0.0.1", help="bind address"),
-    no_browser: bool = typer.Option(False, "--no-browser", help="don't auto-open a browser"),
+    no_browser: bool = typer.Option(
+        False, "--no-browser", help="don't auto-open a browser"
+    ),
 ):
     """Launch the local viewer — a stdlib web server (no extra deps). Serves the SPA + a read-only
     JSON API over SQLite; the budget modal can also launch a budget-gated re-run (datasets/tasks
@@ -363,8 +500,12 @@ def view(
 
     db_path = str(Path(db).resolve())
     if not Path(db_path).exists():
-        rprint(f"[yellow]no DB at {db_path}[/yellow] — run [bold]ezpz run <experiment>[/bold] first.")
-    serve(db_path, host=host, port=port, open_browser=not no_browser, root=str(Path.cwd()))
+        rprint(
+            f"[yellow]no DB at {db_path}[/yellow] — run [bold]ezpz run <experiment>[/bold] first."
+        )
+    serve(
+        db_path, host=host, port=port, open_browser=not no_browser, root=str(Path.cwd())
+    )
 
 
 drive_app = typer.Typer(add_completion=False,
@@ -480,14 +621,14 @@ def drive_status(dataset: str = typer.Option(None, "--dataset")):
 
 _SCAFFOLD: dict[str, str] = {
     "tasks/example_task.yaml": (
-        'name: example_task\n'
+        "name: example_task\n"
         'version: "1"\n'
-        'type: extraction\n'
-        'scorers:\n'
-        '  - name: exact\n'
-        'fields:\n'
-        '  - { name: invoice_number, type: string,   required: true, scorers: [{ name: exact }] }\n'
-        '  - { name: total_amount,   type: currency, required: true, scorers: [{ name: numeric_tolerance, config: { abs: 0.01 } }] }\n'
+        "type: extraction\n"
+        "scorers:\n"
+        "  - name: exact\n"
+        "fields:\n"
+        "  - { name: invoice_number, type: string,   required: true, scorers: [{ name: exact }] }\n"
+        "  - { name: total_amount,   type: currency, required: true, scorers: [{ name: numeric_tolerance, config: { abs: 0.01 } }] }\n"
     ),
     "datasets/example/manifest.jsonl": (
         '{"slug": "doc-001", "path": "docs/doc-001.txt", "mime": "text/plain", '
@@ -495,13 +636,13 @@ _SCAFFOLD: dict[str, str] = {
     ),
     "datasets/example/docs/doc-001.txt": "DEMO INVOICE\nInvoice #: INV-001\nTotal: $100.00\n",
     "datasets/example/ground_truth/doc-001.json": (
-        '{\n'
+        "{\n"
         '  "doc_id": "content-hash-resolved-at-load-time",\n'
         '  "fields": {\n'
         '    "invoice_number": "INV-001",\n'
         '    "total_amount": { "amount": "100.00", "currency": "USD" }\n'
-        '  }\n'
-        '}\n'
+        "  }\n"
+        "}\n"
     ),
     "experiments/example.yaml": (
         "# Runnable with NO API keys — uses the built-in deterministic `fake` adapter:\n"
@@ -540,8 +681,8 @@ _SCAFFOLD: dict[str, str] = {
         "Make it discoverable by either:\n"
         "  - listing it in an experiment's `plugins:` field:  plugins: [custom_adapter_example]\n"
         "  - or advertising it as an entry point in your pyproject.toml:\n"
-        '        [project.entry-points.\"ezpz.adapters\"]\n'
-        '        myapp = \"custom_adapter_example\"\n'
+        '        [project.entry-points."ezpz.adapters"]\n'
+        '        myapp = "custom_adapter_example"\n'
         "Then reference `adapter: myapp` in a pipeline.\n"
         '"""\n'
         "from typing import Any\n"
