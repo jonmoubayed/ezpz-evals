@@ -55,8 +55,9 @@ packages = ["src/ezpz"]
 artifacts = ["src/ezpz/ui/static/*"]   # ship the viewer SPA (non-.py) in the wheel
 
 [[tool.mypy.overrides]]
-# Optional adapter SDKs aren't installed in the base/dev env.
+# Optional adapter/remote SDKs aren't installed in the base/dev env.
 module = [
-    "google.*", "anthropic.*", "openai.*", "httpx", "llama_index.*", "llama_parse",
+    "google.*", "google_auth_oauthlib.*", "googleapiclient.*",
+    "anthropic.*", "openai.*", "httpx", "llama_index.*", "llama_parse",
 ]
 ignore_missing_imports = true
