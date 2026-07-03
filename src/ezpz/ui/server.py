@@ -104,6 +104,29 @@ def api_route(store: SqliteStore, path: str, query: dict[str, str]) -> tuple[int
             return 400, {"error": "sample/cap must be numeric"}
         return 200, {"run": run_id, **D.estimate(store, run_id, sample, cap)}
 
+    # ---- climb GET endpoints ----
+
+    if path == "/api/climb/triage":
+        from ezpz.climb.triage import triage_queue
+
+        try:
+            limit = int(query.get("limit", "50"))
+        except ValueError:
+            limit = 50
+        return 200, {"run": run_id, "items": triage_queue(store, run_id, limit)}
+
+    if path == "/api/climb/proposals":
+        from ezpz.climb.ledger import list_proposals
+
+        status_filter = query.get("status") or None
+        proposals = list_proposals(store, run_id=run_id, status=status_filter)
+        return 200, {"proposals": [p.model_dump() for p in proposals]}
+
+    if path == "/api/climb/history":
+        from ezpz.climb.history import climb_history
+
+        return 200, climb_history(store, run_id)
+
     return 404, {"error": f"unknown endpoint {path}"}
 
 
@@ -202,6 +225,156 @@ def _make_handler(db_path: str, root: str) -> type[BaseHTTPRequestHandler]:
                     return
                 self._json(200, L.cancel(body["run"]))
                 return
+
+            # ---- climb POST endpoints ----
+
+            if parsed.path == "/api/chat":
+                message = body.get("message", "")
+                if not message or not str(message).strip():
+                    self._json(400, {"error": "missing or empty 'message'"})
+                    return
+                store = self._store()
+                run_id = _default_run(store, body.get("run"))
+                if run_id is None:
+                    self._json(404, {"error": "no runs found"})
+                    return
+                session_id = body.get("session") or None
+                try:
+                    from ezpz.climb.agent import ClimbAgent, MissingKeyError
+                    agent = ClimbAgent(store, root, db_path)
+                    result = agent.chat(run_id, session_id, str(message))
+                    self._json(200, result)
+                except MissingKeyError as exc:
+                    self._json(503, {"error": str(exc)})
+                except Exception as exc:
+                    self._json(502, {"error": "chat backend error: " + str(exc)})
+                return
+
+            if parsed.path == "/api/climb/propose":
+                store = self._store()
+                run_id = _default_run(store, body.get("run"))
+                if run_id is None:
+                    self._json(404, {"error": "no runs found"})
+                    return
+                fix_type = body.get("fix_type")
+                target = body.get("target", {})
+                patch = body.get("patch", {})
+                rationale = body.get("rationale")
+                if not fix_type:
+                    self._json(400, {"error": "missing 'fix_type'"})
+                    return
+                try:
+                    from ezpz.climb.ledger import create_proposal
+                    p = create_proposal(
+                        store,
+                        run_id=run_id,
+                        fix_type=fix_type,
+                        target=target,
+                        patch=patch,
+                        rationale=rationale,
+                        created_by="user",
+                    )
+                    self._json(200, {"proposal_id": p.proposal_id})
+                except ValueError as exc:
+                    self._json(400, {"error": str(exc)})
+                return
+
+            if parsed.path == "/api/climb/approve":
+                proposal_id = body.get("id")
+                if not proposal_id:
+                    self._json(400, {"error": "missing 'id'"})
+                    return
+                cap = body.get("cap")
+                if cap is not None:
+                    try:
+                        cap = float(cap)
+                    except (TypeError, ValueError):
+                        self._json(400, {"error": "cap must be numeric"})
+                        return
+                store = self._store()
+                from ezpz.climb.fixes import apply_proposal
+                from ezpz.climb.ledger import get_proposal, set_status
+                from ezpz.store.blobs import BlobStore
+
+                blobs = BlobStore(str(Path(db_path).parent / "blobs"))
+
+                # Transition: proposed → approved (skip if already approved)
+                try:
+                    p = get_proposal(store, proposal_id)
+                except KeyError:
+                    self._json(404, {"error": f"proposal '{proposal_id}' not found"})
+                    return
+                if p.status == "proposed":
+                    try:
+                        set_status(store, proposal_id, "approved")
+                    except ValueError as exc:
+                        self._json(409, {"error": str(exc)})
+                        return
+                elif p.status != "approved":
+                    self._json(409, {"error": f"Cannot approve from status '{p.status}'"})
+                    return
+
+                result = apply_proposal(store, blobs, root, db_path, proposal_id, cap=cap)
+                status = result.get("status")
+
+                if status == "applied":
+                    self._json(200, result)
+                elif status in ("running", "launched"):
+                    self._json(200, result)
+                elif status == "refused":
+                    self._json(200, result)
+                elif status == "needs_cap":
+                    self._json(400, result)
+                elif status in ("busy", "invalid_state"):
+                    self._json(409, result)
+                elif status == "failed":
+                    self._json(200, result)
+                else:
+                    self._json(200, result)
+                return
+
+            if parsed.path == "/api/climb/reject":
+                proposal_id = body.get("id")
+                if not proposal_id:
+                    self._json(400, {"error": "missing 'id'"})
+                    return
+                reason = body.get("reason")
+                store = self._store()
+                from ezpz.climb.ledger import get_proposal, set_status
+
+                try:
+                    get_proposal(store, proposal_id)
+                except KeyError:
+                    self._json(404, {"error": f"proposal '{proposal_id}' not found"})
+                    return
+                try:
+                    result: dict = {}
+                    if reason:
+                        result["reason"] = reason
+                    set_status(store, proposal_id, "rejected", result=result or None)
+                    self._json(200, {"status": "rejected", "proposal_id": proposal_id})
+                except ValueError as exc:
+                    self._json(409, {"error": str(exc)})
+                return
+
+            if parsed.path == "/api/climb/undo":
+                proposal_id = body.get("id")
+                if not proposal_id:
+                    self._json(400, {"error": "missing 'id'"})
+                    return
+                store = self._store()
+                from ezpz.climb.fixes import undo_proposal
+                from ezpz.store.blobs import BlobStore
+
+                blobs = BlobStore(str(Path(db_path).parent / "blobs"))
+                result = undo_proposal(store, blobs, root, db_path, proposal_id)
+                status = result.get("status")
+                if status == "undone":
+                    self._json(200, result)
+                else:
+                    self._json(409, result)
+                return
+
             self._json(404, {"error": f"unknown endpoint {parsed.path}"})
 
         def _serve_static(self, path: str) -> None:

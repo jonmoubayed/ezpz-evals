@@ -27,3 +27,4 @@ dist/
 # Editor / OS / agent-local
 .DS_Store
 .claude/settings.local.json
+.superpowers/
