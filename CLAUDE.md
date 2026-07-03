@@ -38,6 +38,8 @@ QA/RAG later) and comparing tools/models on the same cohort.
 - Re-score a cached run (free): `ezpz score <run_id>`  ·  Compare: `ezpz compare <a> <b>`  ·  View: `ezpz view`
 - Triage a finished run: `ezpz triage <run_id>`
 - Drive sync: `ezpz drive pull/push/status` (extra: `.[gdrive]`, env `EZPZ_GDRIVE_CREDENTIALS`)
+- Share datasets (encrypted): `ezpz data push <name>@<ver>` · `ezpz data pull <name>@<ver>` · `ezpz data list`
+  — needs the `rclone` binary and an `ezpz.yaml` `data:` section (see `examples/ezpz.yaml`).
 
 ## Repo map (`src/ezpz/`)
 - `core/` — contracts (Pydantic): values, document, task, result, score, run. **Load-bearing; change deliberately.**

@@ -15,6 +15,10 @@ dist/
 *.sqlite
 *.sqlite-journal
 
+# Pulled datasets (real, possibly sensitive) — synced via `ezpz data`, never committed.
+# examples/datasets/ stays tracked; this root-anchored rule only ignores ./datasets/.
+/datasets/
+
 # Tooling caches
 .mypy_cache/
 .pytest_cache/
