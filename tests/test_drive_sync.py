@@ -179,24 +179,39 @@ def _md5(b: bytes) -> str:
 class FakeDrive:
     """Dict-backed stand-in for DriveClient. Tree: relpath -> bytes (md5 derived)."""
 
-    def __init__(self, folder_id="root1", name="invoices_v1", tree=None):
+    def __init__(self, folder_id="root1", name="invoices_v1", tree=None,
+                 fail_paths=None, duplicate_paths=None):
         self.folder = {"id": folder_id, "name": name}
-        self.tree: dict[str, bytes] = dict(tree or {})       # relpath -> content
+        self.tree: dict[str, bytes] = dict(tree or {})
         self.ids: dict[str, str] = {p: f"id-{p}" for p in self.tree}
-        self.uploads: list[tuple[str, str]] = []             # (folder_id, name)
-        self.updates: list[str] = []                          # file_ids
+        self.uploads: list[tuple[str, str]] = []
+        self.updates: list[str] = []
         self.subfolders: dict[str, str] = {"docs": "fld-docs", "ground_truth": "fld-gt"}
+        self.fail_paths: set[str] = set(fail_paths or [])       # F1
+        self.ensured: list[str] = []                              # F4
+        self.duplicate_paths: set[str] = set(duplicate_paths or [])  # F6
 
     def resolve_folder(self, ref):
         return dict(self.folder)
 
+    def find_subfolder(self, folder_id, name):
+        """Read-only: return subfolder id or None (never creates)."""
+        return self.subfolders.get(name)
+
     def list_tree(self, folder_id):
-        return {p: {"id": self.ids[p], "md5": _md5(b), "size": len(b), "mime": "text/plain"}
-                for p, b in self.tree.items()}
+        result = {}
+        for p, b in self.tree.items():
+            if p in self.duplicate_paths:
+                result[p] = {"id": None, "md5": None, "size": 0, "mime": None, "duplicate": True}
+            else:
+                result[p] = {"id": self.ids[p], "md5": _md5(b), "size": len(b), "mime": "text/plain"}
+        return result
 
     def download(self, file_id):
         for p, i in self.ids.items():
             if i == file_id:
+                if p in self.fail_paths:
+                    raise RuntimeError("boom")
                 return self.tree[p]
         raise KeyError(file_id)
 
@@ -209,19 +224,25 @@ class FakeDrive:
     def update(self, file_id, data):
         for p, i in self.ids.items():
             if i == file_id:
+                if p in self.fail_paths:
+                    raise RuntimeError("boom")
                 self.tree[p] = data
                 self.updates.append(file_id)
                 return {"id": file_id, "md5": _md5(data)}
         raise KeyError(file_id)
 
     def upload_new(self, folder_id, name, data, mime="application/octet-stream"):
-        rel = {"fld-docs": "docs/", "fld-gt": "ground_truth/"}.get(folder_id, f"{folder_id}/") + name
+        prefix = {"fld-docs": "docs/", "fld-gt": "ground_truth/"}.get(folder_id, f"{folder_id}/")
+        rel = prefix + name
+        if rel in self.fail_paths:
+            raise RuntimeError("boom")
         self.tree[rel] = data
         self.ids[rel] = f"id-{rel}"
         self.uploads.append((folder_id, name))
         return {"id": self.ids[rel], "md5": _md5(data)}
 
     def ensure_subfolder(self, folder_id, name):
+        self.ensured.append(name)
         return self.subfolders.setdefault(name, f"fld-{name}")
 
 
@@ -499,3 +520,252 @@ def test_cli_drive_dataset_default_ambiguous_errors(tmp_path, monkeypatch):
     r = CliRunner().invoke(cli_app, ["drive", "status"])
     assert r.exit_code == 1
     assert "a" in r.output and "b" in r.output  # lists the candidates
+
+
+# ---- F1: per-file error containment ----
+
+def test_pull_per_file_error_containment(tmp_path):
+    """A failing download does not abort pull; manifest + state always written."""
+    from ezpz.remotes.sync import load_sync_state, pull_dataset
+    drive = FakeDrive(
+        tree={
+            "docs/inv-001.txt": b"doc ok",
+            "docs/inv-002.txt": b"doc fail",
+            "ground_truth/inv-001.json": b'{"fields": {}}',
+        },
+        fail_paths={"docs/inv-002.txt"},
+    )
+    s = pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    assert (ddir / "docs/inv-001.txt").exists()
+    assert not (ddir / "docs/inv-002.txt").exists()
+    assert any("inv-002.txt" in f for f, _ in s["failed"])
+    assert (ddir / "manifest.jsonl").exists()
+    state = load_sync_state(ddir)
+    assert state is not None
+    assert "docs/inv-001.txt" in state["files"]
+    assert "docs/inv-002.txt" not in state["files"]
+
+
+def test_push_per_file_error_containment(tmp_path):
+    """A failing upload does not abort push; state saved with successful pins."""
+    from ezpz.remotes.sync import load_sync_state, pull_dataset, push_dataset
+    drive = FakeDrive(tree={
+        "docs/inv-001.txt": b"doc",
+        "ground_truth/inv-001.json": b'{"fields": {}}',
+    })
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    # modify existing GT (will go through update path)
+    (ddir / "ground_truth/inv-001.json").write_bytes(b'{"fields": {"x": "y"}}')
+    # new GT (will go through upload_new path) — will succeed
+    (ddir / "ground_truth/inv-002.json").write_bytes(b'{"fields": {}}')
+    drive.fail_paths.add("ground_truth/inv-001.json")
+
+    s = push_dataset(drive, ddir)
+    assert "ground_truth/inv-002.json" in s["pushed_new"]
+    assert any("inv-001.json" in f for f, _ in s["failed"])
+    state = load_sync_state(ddir)
+    assert "ground_truth/inv-002.json" in state["files"]
+
+
+def test_push_failed_file_pushed_on_retry(tmp_path):
+    """Previously-failed file (no stale pin) is uploaded on next push after failure cleared."""
+    from ezpz.remotes.sync import pull_dataset, push_dataset
+    drive = FakeDrive(tree={"docs/inv-001.txt": b"doc",
+                            "ground_truth/inv-001.json": b'{"fields": {}}'})
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    (ddir / "ground_truth/inv-001.json").write_bytes(b'{"fields": {"x": "y"}}')
+    drive.fail_paths.add("ground_truth/inv-001.json")
+    s1 = push_dataset(drive, ddir)
+    assert any("inv-001.json" in f for f, _ in s1["failed"])
+
+    drive.fail_paths.discard("ground_truth/inv-001.json")
+    s2 = push_dataset(drive, ddir)
+    assert ("ground_truth/inv-001.json" in s2["pushed"] or
+            "ground_truth/inv-001.json" in s2["pushed_new"])
+
+
+# ---- F2: empty first pull ----
+
+def test_pull_empty_drive_no_crash(tmp_path):
+    """Pulling a folder with no sync-dir files must not raise."""
+    from ezpz.remotes.sync import load_sync_state, pull_dataset
+    drive = FakeDrive(tree={"notes.md": b"ignore me"})
+    s = pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    assert s["ignored"] == ["notes.md"]
+    assert (ddir / "manifest.jsonl").exists()
+    assert load_sync_state(ddir) is not None
+
+
+# ---- F3: bad run id ----
+
+def test_cli_push_run_bad_id_exits_nonzero(tmp_path, monkeypatch):
+    """drive push --run nonexistent → exit 1, message mentions run id."""
+    monkeypatch.chdir(tmp_path)
+    drive = _fake()
+    _patch_client(monkeypatch, drive)
+    runner = CliRunner()
+    runner.invoke(cli_app, ["drive", "pull", "root1"])
+
+    import ezpz.cli.main as cli_mod
+
+    class _FakeStore:
+        def init_db(self): pass
+        def export(self, run_id): raise KeyError(run_id)
+
+    monkeypatch.setattr(cli_mod, "_store_and_cache", lambda: (_FakeStore(), None))
+    r = runner.invoke(cli_app, ["drive", "push", "--run", "nonexistent"])
+    assert r.exit_code == 1
+    assert "nonexistent" in r.output
+
+
+# ---- F4: pull read-only ----
+
+def test_pull_never_calls_ensure_subfolder(tmp_path):
+    """pull_dataset must not call ensure_subfolder (read-only)."""
+    from ezpz.remotes.sync import pull_dataset
+    drive = _fake()
+    pull_dataset(drive, tmp_path, "root1")
+    assert drive.ensured == []
+
+
+def test_pull_records_none_gt_folder_id_when_missing(tmp_path):
+    """pull records None gt_folder_id when Drive folder has no ground_truth/."""
+    from ezpz.remotes.sync import load_sync_state, pull_dataset
+    drive = FakeDrive(tree={"docs/inv-001.txt": b"doc only"})
+    drive.subfolders = {"docs": "fld-docs"}   # no ground_truth
+    pull_dataset(drive, tmp_path, "root1")
+    state = load_sync_state(tmp_path / "invoices_v1")
+    assert state["gt_folder_id"] is None
+
+
+def test_push_creates_gt_folder_when_none(tmp_path):
+    """push creates ground_truth/ on demand when gt_folder_id is None after a docs-only pull."""
+    from ezpz.remotes.sync import pull_dataset, push_dataset
+    drive = FakeDrive(tree={"docs/inv-001.txt": b"doc only"})
+    drive.subfolders = {"docs": "fld-docs"}
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    (ddir / "ground_truth").mkdir(parents=True, exist_ok=True)
+    (ddir / "ground_truth/inv-001.json").write_bytes(b'{"fields": {}}')
+    s = push_dataset(drive, ddir)
+    assert "ground_truth/inv-001.json" in s["pushed_new"]
+    assert "ground_truth" in drive.ensured
+
+
+# ---- F5: refresh token fallback ----
+
+def test_refresh_error_falls_through_to_flow(monkeypatch, tmp_path):
+    """Expired token whose refresh() raises falls through to re-consent flow."""
+    import ezpz.remotes.gdrive as gdrive_mod
+    creds_file = tmp_path / "client.json"
+    creds_file.write_text("{}")
+    monkeypatch.setenv("EZPZ_GDRIVE_CREDENTIALS", str(creds_file))
+    monkeypatch.setattr(gdrive_mod, "_token_path", lambda: tmp_path / "tok.json")
+
+    class FakeNewCreds:
+        valid, expired, refresh_token = True, False, None
+        def to_json(self): return '{"token": "new"}'
+
+    class FakeExpiredCreds:
+        valid, expired, refresh_token = False, True, "stale"
+        def refresh(self, request): raise RuntimeError("Token revoked")
+
+    flow_mod = types.ModuleType("google_auth_oauthlib.flow")
+    class InstalledAppFlow:
+        @classmethod
+        def from_client_secrets_file(cls, p, s): return cls()
+        def run_local_server(self, port=0): return FakeNewCreds()
+    flow_mod.InstalledAppFlow = InstalledAppFlow
+
+    oauth_pkg = types.ModuleType("google_auth_oauthlib")
+    oauth_pkg.flow = flow_mod
+    creds_mod = types.ModuleType("google.oauth2.credentials")
+    class Credentials:
+        @classmethod
+        def from_authorized_user_file(cls, path, scopes): return FakeExpiredCreds()
+    creds_mod.Credentials = Credentials
+
+    transport_mod = types.ModuleType("google.auth.transport.requests")
+    transport_mod.Request = object
+
+    disc_mod = types.ModuleType("googleapiclient.discovery")
+    disc_mod.build = lambda *a, **k: object()
+    gapi_pkg = types.ModuleType("googleapiclient")
+    gapi_pkg.discovery = disc_mod
+
+    google_pkg = types.ModuleType("google")
+    google_oauth2_pkg = types.ModuleType("google.oauth2")
+    google_auth_pkg = types.ModuleType("google.auth")
+    google_auth_transport_pkg = types.ModuleType("google.auth.transport")
+    google_pkg.oauth2 = google_oauth2_pkg
+    google_pkg.auth = google_auth_pkg
+    google_auth_pkg.transport = google_auth_transport_pkg
+
+    for name, m in {
+        "google": google_pkg, "google.oauth2": google_oauth2_pkg,
+        "google.auth": google_auth_pkg, "google.auth.transport": google_auth_transport_pkg,
+        "google.auth.transport.requests": transport_mod,
+        "google_auth_oauthlib": oauth_pkg, "google_auth_oauthlib.flow": flow_mod,
+        "google.oauth2.credentials": creds_mod,
+        "googleapiclient": gapi_pkg, "googleapiclient.discovery": disc_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, m)
+
+    client = DriveClient.connect()
+    assert isinstance(client, DriveClient)
+    assert (tmp_path / "tok.json").read_text() == '{"token": "new"}'
+
+
+# ---- F6: duplicate filenames ----
+
+def test_pull_duplicate_reported_not_downloaded(tmp_path):
+    """Duplicate relpath goes to 'duplicates', not downloaded, exit stays 0."""
+    from ezpz.remotes.sync import pull_dataset
+    drive = FakeDrive(
+        tree={"docs/inv-001.txt": b"doc ok",
+              "ground_truth/inv-001.json": b'{"fields": {}}'},
+        duplicate_paths={"ground_truth/inv-001.json"},
+    )
+    s = pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    assert "ground_truth/inv-001.json" in s["duplicates"]
+    assert not (ddir / "ground_truth/inv-001.json").exists()
+    assert (ddir / "docs/inv-001.txt").exists()
+    # manifest must NOT link to the duplicate GT
+    from ezpz.remotes.sync import read_manifest
+    recs = read_manifest(ddir)
+    assert "ground_truth_path" not in recs.get("docs/inv-001.txt", {})
+
+
+def test_pull_duplicate_keeps_old_pin(tmp_path):
+    """Re-pull with a duplicate keeps the old pin."""
+    from ezpz.remotes.sync import load_sync_state, pull_dataset
+    drive = _fake()
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    old_pin = load_sync_state(ddir)["files"]["ground_truth/inv-001.json"]
+    drive.duplicate_paths.add("ground_truth/inv-001.json")
+    pull_dataset(drive, tmp_path, "root1")
+    assert load_sync_state(ddir)["files"].get("ground_truth/inv-001.json") == old_pin
+
+
+# ---- F7: unlinked GT warning ----
+
+def test_push_unlinked_gt_warning(tmp_path):
+    """New GT named after slug (not stem) flagged as unlinked; stem-named one is fine."""
+    from ezpz.remotes.sync import pull_dataset, push_dataset
+    drive = FakeDrive(tree={"docs/inv 002 FINAL.pdf": b"%PDF"})
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    (ddir / "ground_truth").mkdir(parents=True, exist_ok=True)
+    # named after slug — WRONG, should warn
+    (ddir / "ground_truth/inv-002-final.json").write_bytes(b'{"fields": {}}')
+    # named after exact stem — CORRECT, should not warn
+    (ddir / "ground_truth/inv 002 FINAL.json").write_bytes(b'{"fields": {}}')
+    s = push_dataset(drive, ddir)
+    assert "ground_truth/inv-002-final.json" in s.get("unlinked_gt", [])
+    assert "ground_truth/inv 002 FINAL.json" not in s.get("unlinked_gt", [])

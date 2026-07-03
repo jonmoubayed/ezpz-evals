@@ -47,6 +47,7 @@ def read_manifest(dataset_dir: Path) -> dict[str, dict]:
 
 
 def write_manifest(dataset_dir: Path, recs: dict[str, dict]) -> None:
+    dataset_dir.mkdir(parents=True, exist_ok=True)  # F2: ensure dir exists even on empty pull
     lines = [json.dumps(recs[p]) for p in sorted(recs)]
     (dataset_dir / "manifest.jsonl").write_text("\n".join(lines) + "\n")
 
@@ -76,33 +77,45 @@ def pull_dataset(
     summary: dict[str, Any] = {
         "dataset": name, "new": [], "updated": [], "unchanged": [],
         "skipped_local_modified": [], "ignored": [], "gone_remote": [], "pruned": [],
+        "failed": [], "duplicates": [],  # F1, F6
     }
     files_state: dict[str, dict] = {}
 
     # --- Phase 1: process files present in remote ---
     for rel in sorted(remote):
         meta = remote[rel]
+        # F6: duplicate filename in this Drive folder — report but do not download
+        if meta.get("duplicate"):
+            summary["duplicates"].append(rel)
+            if rel in old_state["files"]:
+                files_state[rel] = old_state["files"][rel]  # retain old pin
+            continue
         if not rel.startswith(_SYNC_DIRS) or meta["md5"] is None:
             summary["ignored"].append(rel)
             continue
         local = ddir / rel
         pulled = old_state["files"].get(rel)
-        if local.exists():
-            lmd5 = local_md5(local)
-            if lmd5 == meta["md5"]:
-                summary["unchanged"].append(rel)
-            elif pulled and lmd5 != pulled["md5"] and not force:
-                summary["skipped_local_modified"].append(rel)
-                files_state[rel] = pulled  # keep the old pin; push handles divergence
-                continue
+        try:  # F1: per-file error containment
+            if local.exists():
+                lmd5 = local_md5(local)
+                if lmd5 == meta["md5"]:
+                    summary["unchanged"].append(rel)
+                elif pulled and lmd5 != pulled["md5"] and not force:
+                    summary["skipped_local_modified"].append(rel)
+                    files_state[rel] = pulled  # keep the old pin; push handles divergence
+                    continue
+                else:
+                    local.write_bytes(client.download(meta["id"]))
+                    summary["updated"].append(rel)
             else:
+                local.parent.mkdir(parents=True, exist_ok=True)
                 local.write_bytes(client.download(meta["id"]))
-                summary["updated"].append(rel)
-        else:
-            local.parent.mkdir(parents=True, exist_ok=True)
-            local.write_bytes(client.download(meta["id"]))
-            summary["new"].append(rel)
-        files_state[rel] = {"id": meta["id"], "md5": meta["md5"], "size": meta["size"]}
+                summary["new"].append(rel)
+            files_state[rel] = {"id": meta["id"], "md5": meta["md5"], "size": meta["size"]}
+        except Exception as e:
+            summary["failed"].append((rel, str(e)))
+            if pulled:  # retain old pin so next pull can still track it
+                files_state[rel] = pulled
 
     # --- Phase 2: handle files gone from remote (pinned but absent from remote) ---
     remote_paths = set(remote)
@@ -140,7 +153,7 @@ def pull_dataset(
             continue  # gone-remote doc — manifest record untouched
         rec = recs.get(rel) or {"slug": slugify(Path(rel).stem), "path": rel}
         gt_rel = f"ground_truth/{Path(rel).stem}.json"
-        if gt_rel in remote:
+        if gt_rel in files_state:  # F8: link only if actually downloaded (not duplicate, not failed)
             rec["ground_truth_path"] = gt_rel
         recs[rel] = rec
 
@@ -150,8 +163,8 @@ def pull_dataset(
         "folder_id": folder["id"],
         "folder_name": folder["name"],
         "pulled_at": _now(),
-        "docs_folder_id": client.ensure_subfolder(folder["id"], "docs"),
-        "gt_folder_id": client.ensure_subfolder(folder["id"], "ground_truth"),
+        "docs_folder_id": client.find_subfolder(folder["id"], "docs"),      # F4: read-only
+        "gt_folder_id": client.find_subfolder(folder["id"], "ground_truth"), # F4: read-only
         "files": files_state,
     })
     return summary
@@ -169,25 +182,40 @@ def push_dataset(client: Any, dataset_dir: Path,
         raise ValueError(f"{dataset_dir} has no {SYNC_FILE} — run `ezpz drive pull` first")
 
     summary: dict[str, Any] = {"pushed": [], "pushed_new": [], "refused_drift": [],
-                               "in_sync": [], "export_uploaded": None}
+                               "in_sync": [], "export_uploaded": None,
+                               "failed": [], "unlinked_gt": []}  # F1, F7
     gt_dir = dataset_dir / "ground_truth"
     for local in sorted(gt_dir.rglob("*.json") if gt_dir.exists() else []):
-        rel = str(local.relative_to(dataset_dir))
+        rel = local.relative_to(dataset_dir).as_posix()  # F8: posix paths on all platforms
         pinned = state["files"].get(rel)
         data = local.read_bytes()
         if pinned is None:
-            meta = client.upload_new(state["gt_folder_id"], local.name, data,
-                                     mime="application/json")
-            state["files"][rel] = {"id": meta["id"], "md5": meta["md5"], "size": len(data)}
-            summary["pushed_new"].append(rel)
+            if state.get("gt_folder_id") is None:  # F4: create folder on demand (push-only)
+                state["gt_folder_id"] = client.ensure_subfolder(state["folder_id"], "ground_truth")
+            try:  # F1
+                meta = client.upload_new(state["gt_folder_id"], local.name, data,
+                                         mime="application/json")
+                state["files"][rel] = {"id": meta["id"], "md5": meta["md5"], "size": len(data)}
+                summary["pushed_new"].append(rel)
+            except Exception as e:
+                summary["failed"].append((rel, str(e)))
         elif hashlib.md5(data).hexdigest() == pinned["md5"]:
             summary["in_sync"].append(rel)
         elif client.file_md5(pinned["id"]) != pinned["md5"]:
             summary["refused_drift"].append(rel)   # remote moved since our pull
         else:
-            meta = client.update(pinned["id"], data)
-            state["files"][rel] = {"id": pinned["id"], "md5": meta["md5"], "size": len(data)}
-            summary["pushed"].append(rel)
+            try:  # F1
+                meta = client.update(pinned["id"], data)
+                state["files"][rel] = {"id": pinned["id"], "md5": meta["md5"], "size": len(data)}
+                summary["pushed"].append(rel)
+            except Exception as e:
+                summary["failed"].append((rel, str(e)))
+
+    # F7: detect new GT files whose stem matches no doc stem (naming trap)
+    doc_stems = {Path(r).stem for r in state["files"] if r.startswith("docs/")}
+    for gt_rel in summary["pushed_new"]:
+        if Path(gt_rel).stem not in doc_stems:
+            summary["unlinked_gt"].append(gt_rel)
 
     if export is not None:
         export_name, export_bytes = export
@@ -208,7 +236,7 @@ def dataset_status(client: Any, dataset_dir: Path) -> dict[str, str]:
     remote = client.list_tree(state["folder_id"])
 
     out: dict[str, str] = {}
-    local_files = {str(p.relative_to(dataset_dir))
+    local_files = {p.relative_to(dataset_dir).as_posix()  # F8: posix paths on all platforms
                    for d in ("docs", "ground_truth") if (dataset_dir / d).exists()
                    for p in (dataset_dir / d).rglob("*") if p.is_file()}
     for rel in sorted(local_files | {r for r in remote if r.startswith(_SYNC_DIRS)}):

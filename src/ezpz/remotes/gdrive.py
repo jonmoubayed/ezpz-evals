@@ -50,8 +50,11 @@ def _load_credentials(credentials_env: str) -> Any:
     except (FileNotFoundError, ValueError):
         pass
     if creds is not None and not creds.valid and creds.expired and creds.refresh_token:
-        from google.auth.transport.requests import Request
-        creds.refresh(Request())
+        try:  # F5: refresh failure (revoked token) falls through to re-consent flow
+            from google.auth.transport.requests import Request
+            creds.refresh(Request())
+        except Exception:
+            creds = None
     if creds is None or not creds.valid:
         flow = InstalledAppFlow.from_client_secrets_file(secrets, SCOPES)
         creds = flow.run_local_server(port=0)
@@ -99,7 +102,9 @@ class DriveClient:
                 return out
 
     def list_tree(self, folder_id: str) -> dict[str, dict]:
-        """relpath -> {id, md5, size, mime}; recurses subfolders; md5 None for Google-native."""
+        """relpath -> {id, md5, size, mime}; recurses subfolders; md5 None for Google-native.
+        Duplicate filenames (same relpath) are marked {duplicate: True} instead of silently
+        clobbering — the caller must handle them."""
         tree: dict[str, dict] = {}
         stack: list[tuple[str, str]] = [(folder_id, "")]
         while stack:
@@ -108,10 +113,19 @@ class DriveClient:
                 rel = f"{prefix}{f['name']}"
                 if f.get("mimeType") == _FOLDER_MIME:
                     stack.append((f["id"], f"{rel}/"))
+                elif rel in tree:  # F6: second file with same name — mark as duplicate
+                    tree[rel] = {"id": None, "md5": None, "size": 0, "mime": None, "duplicate": True}
                 else:
                     tree[rel] = {"id": f["id"], "md5": f.get("md5Checksum"),
                                  "size": int(f.get("size", 0)), "mime": f.get("mimeType")}
         return tree
+
+    def find_subfolder(self, folder_id: str, name: str) -> str | None:
+        """Find a child folder by name; return its id or None (never creates). F4."""
+        for f in self._children(folder_id):
+            if f["name"] == name and f.get("mimeType") == _FOLDER_MIME:
+                return f["id"]
+        return None
 
     def download(self, file_id: str) -> bytes:
         from googleapiclient.http import MediaIoBaseDownload

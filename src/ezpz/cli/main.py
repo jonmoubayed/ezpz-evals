@@ -394,7 +394,9 @@ def _print_summary(title: str, summary: dict) -> None:
     table.add_column("files")
     for key, val in summary.items():
         if isinstance(val, list) and val:
-            table.add_row(key, "\n".join(val))
+            # failed entries are (rel, error_str) tuples — show the relpath
+            items = [v[0] if isinstance(v, tuple) else v for v in val]
+            table.add_row(key, "\n".join(str(i) for i in items))
     rprint(table)
 
 
@@ -416,6 +418,11 @@ def drive_pull(folder: str, dataset: str = typer.Option(None, "--dataset"),
         rprint("[yellow]contents changed — bump the dataset version in experiment refs[/yellow]")
     if summary["skipped_local_modified"]:
         rprint("[yellow]locally-modified files were kept (use --force to overwrite)[/yellow]")
+    if summary.get("duplicates"):  # F6: duplicate filenames — report-only, exit 0
+        rprint("[red]duplicate filenames detected — resolve duplicate names in Drive[/red]")
+    if summary.get("failed"):  # F1: per-file failures → exit 1
+        rprint(f"[red]{len(summary['failed'])} file(s) failed to download[/red]")
+        raise typer.Exit(1)
 
 
 @drive_app.command("push")
@@ -426,14 +433,14 @@ def drive_push(dataset: str = typer.Option(None, "--dataset"),
     from ezpz.remotes.sync import push_dataset
     root = Path(".")
     ddir = (root / "datasets" / dataset) if dataset else _default_drive_dataset(root)
-    export = None
-    if run:
-        store, _ = _store_and_cache()
-        export = (f"ezpz-export-{run}.json", json.dumps(store.export(run)).encode())
-    try:
+    try:  # F3: KeyError from bad run id is caught here alongside RuntimeError/ValueError
+        export = None
+        if run:
+            store, _ = _store_and_cache()
+            export = (f"ezpz-export-{run}.json", json.dumps(store.export(run)).encode())
         client = _drive_client()
         summary = push_dataset(client, ddir, export=export, to_folder=to)
-    except (RuntimeError, ValueError) as e:
+    except (RuntimeError, ValueError, KeyError) as e:
         rprint(f"[red]{e}[/red]")
         raise typer.Exit(1)
     _print_summary(f"drive push — {ddir.name}", summary)
@@ -441,6 +448,14 @@ def drive_push(dataset: str = typer.Option(None, "--dataset"),
         rprint(f"[green]export uploaded:[/green] {summary['export_uploaded']}")
     if summary["refused_drift"]:
         rprint("[red]refused (remote changed since your pull — re-pull first)[/red]")
+        raise typer.Exit(1)
+    if summary.get("unlinked_gt"):  # F7: GT naming warning (non-fatal)
+        rprint("[yellow]warning: GT file(s) match no doc stem "
+               "(name GT after the exact doc filename stem):[/yellow]")
+        for f in summary["unlinked_gt"]:
+            rprint(f"  [yellow]{f}[/yellow]")
+    if summary.get("failed"):  # F1: per-file upload failures → exit 1
+        rprint(f"[red]{len(summary['failed'])} file(s) failed to upload[/red]")
         raise typer.Exit(1)
 
 
