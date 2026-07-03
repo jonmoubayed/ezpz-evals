@@ -49,6 +49,8 @@ def test_local_md5_and_slugify(tmp_path: Path):
 # DriveClient tests (Task 2)
 # ---------------------------------------------------------------------------
 
+# Mid-file import is safe: DriveClient has no top-level Google imports (the SDK is
+# imported lazily inside methods), so importing it never pulls in the [gdrive] extra.
 from ezpz.remotes.gdrive import DriveClient  # noqa: E402
 
 
@@ -126,3 +128,38 @@ def test_connect_runs_flow_and_caches_token_0600(monkeypatch, tmp_path):
     assert isinstance(client, DriveClient)
     assert tok.read_text() == '{"token": "t"}'
     assert (tok.stat().st_mode & 0o777) == 0o600
+
+
+def test_download_passes_supports_all_drives(monkeypatch):
+    """Shared-drive files 404 without supportsAllDrives=True on get_media."""
+    captured: dict = {}
+
+    class FakeFiles:
+        def get_media(self, **kwargs):
+            captured.update(kwargs)
+            return object()  # opaque request handed to MediaIoBaseDownload
+
+    class FakeService:
+        def files(self):
+            return FakeFiles()
+
+    http_mod = types.ModuleType("googleapiclient.http")
+
+    class MediaIoBaseDownload:
+        def __init__(self, buf, request):
+            self._buf = buf
+
+        def next_chunk(self):
+            self._buf.write(b"payload")
+            return None, True
+
+    http_mod.MediaIoBaseDownload = MediaIoBaseDownload
+    gapi_pkg = types.ModuleType("googleapiclient")
+    gapi_pkg.http = http_mod
+    monkeypatch.setitem(sys.modules, "googleapiclient", gapi_pkg)
+    monkeypatch.setitem(sys.modules, "googleapiclient.http", http_mod)
+
+    data = DriveClient(FakeService()).download("file-1")
+    assert data == b"payload"
+    assert captured["fileId"] == "file-1"
+    assert captured.get("supportsAllDrives") is True

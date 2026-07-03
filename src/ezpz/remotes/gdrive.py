@@ -116,7 +116,8 @@ class DriveClient:
     def download(self, file_id: str) -> bytes:
         from googleapiclient.http import MediaIoBaseDownload
         buf = io.BytesIO()
-        dl = MediaIoBaseDownload(buf, self._svc.files().get_media(fileId=file_id))
+        dl = MediaIoBaseDownload(
+            buf, self._svc.files().get_media(fileId=file_id, supportsAllDrives=True))
         done = False
         while not done:
             _, done = dl.next_chunk()
