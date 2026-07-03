@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -41,3 +43,86 @@ def test_local_md5_and_slugify(tmp_path: Path):
     assert local_md5(p) == "5d41402abc4b2a76b9719d911017c592"
     assert slugify("Invoice 001 (Final)") == "invoice-001-final"
     assert slugify("already-good_name.2") == "already-good_name.2"
+
+
+# ---------------------------------------------------------------------------
+# DriveClient tests (Task 2)
+# ---------------------------------------------------------------------------
+
+from ezpz.remotes.gdrive import DriveClient  # noqa: E402
+
+
+def test_connect_without_credentials_env_is_actionable(monkeypatch):
+    monkeypatch.delenv("EZPZ_GDRIVE_CREDENTIALS", raising=False)
+    with pytest.raises(RuntimeError, match="EZPZ_GDRIVE_CREDENTIALS"):
+        DriveClient.connect()
+
+
+def test_connect_without_extra_names_the_install(monkeypatch, tmp_path):
+    creds = tmp_path / "client.json"
+    creds.write_text("{}")
+    monkeypatch.setenv("EZPZ_GDRIVE_CREDENTIALS", str(creds))
+    for mod in list(sys.modules):
+        if mod.startswith(("googleapiclient", "google_auth_oauthlib", "google.oauth2")):
+            monkeypatch.delitem(sys.modules, mod, raising=False)
+    monkeypatch.setitem(sys.modules, "googleapiclient", None)  # force ImportError path
+    with pytest.raises(RuntimeError, match=r"ezpz\[gdrive\]"):
+        DriveClient.connect()
+
+
+def test_connect_runs_flow_and_caches_token_0600(monkeypatch, tmp_path):
+    creds = tmp_path / "client.json"
+    creds.write_text("{}")
+    monkeypatch.setenv("EZPZ_GDRIVE_CREDENTIALS", str(creds))
+    monkeypatch.setattr("ezpz.remotes.gdrive._token_path", lambda: tmp_path / "tok.json")
+
+    class FakeCreds:
+        valid, expired, refresh_token = True, False, None
+        def to_json(self):
+            return '{"token": "t"}'
+
+    flow_mod = types.ModuleType("google_auth_oauthlib.flow")
+    class InstalledAppFlow:
+        @classmethod
+        def from_client_secrets_file(cls, path, scopes):
+            assert scopes == ["https://www.googleapis.com/auth/drive"]
+            return cls()
+        def run_local_server(self, port=0):
+            return FakeCreds()
+    flow_mod.InstalledAppFlow = InstalledAppFlow
+
+    oauth_pkg = types.ModuleType("google_auth_oauthlib")
+    oauth_pkg.flow = flow_mod
+    creds_mod = types.ModuleType("google.oauth2.credentials")
+    class Credentials:
+        @classmethod
+        def from_authorized_user_file(cls, path, scopes):
+            raise FileNotFoundError  # no cached token yet -> flow runs
+    creds_mod.Credentials = Credentials
+    disc_mod = types.ModuleType("googleapiclient.discovery")
+    disc_mod.build = lambda *a, **k: object()
+    gapi_pkg = types.ModuleType("googleapiclient")
+    gapi_pkg.discovery = disc_mod
+
+    # google and google.oauth2 are not installed in this venv — register stub parents
+    # so that "from google.oauth2.credentials import Credentials" can resolve the dotted name
+    google_pkg = types.ModuleType("google")
+    google_oauth2_pkg = types.ModuleType("google.oauth2")
+    google_pkg.oauth2 = google_oauth2_pkg  # type: ignore[attr-defined]
+
+    for name, m in {
+        "google": google_pkg,
+        "google.oauth2": google_oauth2_pkg,
+        "google_auth_oauthlib": oauth_pkg,
+        "google_auth_oauthlib.flow": flow_mod,
+        "google.oauth2.credentials": creds_mod,
+        "googleapiclient": gapi_pkg,
+        "googleapiclient.discovery": disc_mod,
+    }.items():
+        monkeypatch.setitem(sys.modules, name, m)
+
+    client = DriveClient.connect()
+    tok = tmp_path / "tok.json"
+    assert isinstance(client, DriveClient)
+    assert tok.read_text() == '{"token": "t"}'
+    assert (tok.stat().st_mode & 0o777) == 0o600
