@@ -348,10 +348,10 @@ def _make_handler(db_path: str, root: str) -> type[BaseHTTPRequestHandler]:
                     self._json(404, {"error": f"proposal '{proposal_id}' not found"})
                     return
                 try:
-                    result: dict = {}
+                    reject_result: dict = {}
                     if reason:
-                        result["reason"] = reason
-                    set_status(store, proposal_id, "rejected", result=result or None)
+                        reject_result["reason"] = reason
+                    set_status(store, proposal_id, "rejected", result=reject_result or None)
                     self._json(200, {"status": "rejected", "proposal_id": proposal_id})
                 except ValueError as exc:
                     self._json(409, {"error": str(exc)})

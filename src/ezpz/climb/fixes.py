@@ -158,11 +158,9 @@ def _apply_gt_correction(
             set_status(store, proposal_id, "failed", result=result)
             return {"status": "failed", "proposal_id": proposal_id, **result}
 
-    # Snapshot: blob of current bytes (or None for a new file)
-    if created_file:
-        before_blob = None
-    else:
-        before_blob = blobs.put(current_bytes)
+    # Snapshot: blob of current bytes (or None for a new file).
+    # created_file ⇔ current_bytes is None; the None-check narrows the type for blobs.put.
+    before_blob = None if current_bytes is None else blobs.put(current_bytes)
 
     # Apply changes to a copy of the fields dict
     new_fields = dict(current_fields)
