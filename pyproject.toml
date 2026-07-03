@@ -42,6 +42,7 @@ anthropic = ["anthropic>=0.40"]           # Anthropic Claude SDK
 openai = ["openai>=1.40"]                 # OpenAI SDK
 extend = ["httpx>=0.27"]                  # REST adapter; swap for official SDK if available
 llamaindex = ["llama-index>=0.11", "llama-index-llms-openai", "llama-parse"]
+gdrive = ["google-api-python-client>=2.100", "google-auth-oauthlib>=1.2"]  # `ezpz drive` sync
 embeddings = ["numpy"]                     # for embedding-similarity scorer
 ui = []                                    # viewer is Python stdlib only (`ezpz view`); kept for back-compat
 dev = ["pytest>=8", "ruff", "mypy", "types-PyYAML"]
@@ -54,8 +55,9 @@ packages = ["src/ezpz"]
 artifacts = ["src/ezpz/ui/static/*"]   # ship the viewer SPA (non-.py) in the wheel
 
 [[tool.mypy.overrides]]
-# Optional adapter SDKs aren't installed in the base/dev env.
+# Optional adapter/remote SDKs aren't installed in the base/dev env.
 module = [
-    "google.*", "anthropic.*", "openai.*", "httpx", "llama_index.*", "llama_parse",
+    "google.*", "google_auth_oauthlib.*", "googleapiclient.*",
+    "anthropic.*", "openai.*", "httpx", "llama_index.*", "llama_parse",
 ]
 ignore_missing_imports = true

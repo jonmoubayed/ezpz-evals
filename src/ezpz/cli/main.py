@@ -367,6 +367,117 @@ def view(
     serve(db_path, host=host, port=port, open_browser=not no_browser, root=str(Path.cwd()))
 
 
+drive_app = typer.Typer(add_completion=False,
+                        help="Sync datasets/GT with Google Drive (pull/push/status).")
+app.add_typer(drive_app, name="drive")
+
+
+def _drive_client():
+    """Seam: tests monkeypatch this; real path is OAuth via the [gdrive] extra."""
+    from ezpz.remotes.gdrive import DriveClient
+    return DriveClient.connect()
+
+
+def _default_drive_dataset(root: Path) -> Path:
+    from ezpz.remotes.sync import SYNC_FILE
+    candidates = sorted(p.parent for p in (root / "datasets").glob(f"*/{SYNC_FILE}"))
+    if len(candidates) != 1:
+        names = ", ".join(c.name for c in candidates) or "(none)"
+        rprint(f"[red]--dataset required[/red] — candidates: {names}")
+        raise typer.Exit(1)
+    return candidates[0]
+
+
+def _print_summary(title: str, summary: dict) -> None:
+    table = Table(title=title)
+    table.add_column("bucket")
+    table.add_column("files")
+    for key, val in summary.items():
+        if isinstance(val, list) and val:
+            # failed entries are (rel, error_str) tuples — show the relpath
+            items = [v[0] if isinstance(v, tuple) else v for v in val]
+            table.add_row(key, "\n".join(str(i) for i in items))
+    rprint(table)
+
+
+@drive_app.command("pull")
+def drive_pull(folder: str, dataset: str = typer.Option(None, "--dataset"),
+               force: bool = typer.Option(False, "--force"),
+               prune: bool = typer.Option(False, "--prune")):
+    """Materialize a Drive folder (docs/ + ground_truth/) into datasets/<name>/."""
+    from ezpz.remotes.sync import pull_dataset
+    try:
+        client = _drive_client()
+        summary = pull_dataset(client, Path("datasets"), folder, dataset,
+                               force=force, prune=prune)
+    except (RuntimeError, ValueError) as e:
+        rprint(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    _print_summary(f"drive pull → datasets/{summary['dataset']}", summary)
+    if summary["updated"] or summary["new"] or summary["pruned"]:
+        rprint("[yellow]contents changed — bump the dataset version in experiment refs[/yellow]")
+    if summary["skipped_local_modified"]:
+        rprint("[yellow]locally-modified files were kept (use --force to overwrite)[/yellow]")
+    if summary.get("duplicates"):  # F6: duplicate filenames — report-only, exit 0
+        rprint("[red]duplicate filenames detected — resolve duplicate names in Drive[/red]")
+    if summary.get("failed"):  # F1: per-file failures → exit 1
+        rprint(f"[red]{len(summary['failed'])} file(s) failed to download[/red]")
+        raise typer.Exit(1)
+
+
+@drive_app.command("push")
+def drive_push(dataset: str = typer.Option(None, "--dataset"),
+               run: str = typer.Option(None, "--run", help="also upload this run's export JSON"),
+               to: str = typer.Option(None, "--to", help="destination folder id for the export")):
+    """Upload locally-modified GT (per-file drift check) and optionally a run export."""
+    from ezpz.remotes.sync import push_dataset
+    root = Path(".")
+    ddir = (root / "datasets" / dataset) if dataset else _default_drive_dataset(root)
+    try:  # F3: KeyError from bad run id is caught here alongside RuntimeError/ValueError
+        export = None
+        if run:
+            store, _ = _store_and_cache()
+            export = (f"ezpz-export-{run}.json", json.dumps(store.export(run)).encode())
+        client = _drive_client()
+        summary = push_dataset(client, ddir, export=export, to_folder=to)
+    except (RuntimeError, ValueError, KeyError) as e:
+        rprint(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    _print_summary(f"drive push — {ddir.name}", summary)
+    if summary["export_uploaded"]:
+        rprint(f"[green]export uploaded:[/green] {summary['export_uploaded']}")
+    if summary["refused_drift"]:
+        rprint("[red]refused (remote changed since your pull — re-pull first)[/red]")
+        raise typer.Exit(1)
+    if summary.get("unlinked_gt"):  # F7: GT naming warning (non-fatal)
+        rprint("[yellow]warning: GT file(s) match no doc stem "
+               "(name GT after the exact doc filename stem):[/yellow]")
+        for f in summary["unlinked_gt"]:
+            rprint(f"  [yellow]{f}[/yellow]")
+    if summary.get("failed"):  # F1: per-file upload failures → exit 1
+        rprint(f"[red]{len(summary['failed'])} file(s) failed to upload[/red]")
+        raise typer.Exit(1)
+
+
+@drive_app.command("status")
+def drive_status(dataset: str = typer.Option(None, "--dataset")):
+    """Three-way local/pulled/remote comparison. Read-only."""
+    from ezpz.remotes.sync import dataset_status
+    root = Path(".")
+    ddir = (root / "datasets" / dataset) if dataset else _default_drive_dataset(root)
+    try:
+        st = dataset_status(_drive_client(), ddir)
+    except (RuntimeError, ValueError) as e:
+        rprint(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    table = Table(title=f"drive status — {ddir.name}")
+    table.add_column("file")
+    table.add_column("state")
+    for rel, s in st.items():
+        table.add_row(rel, s)
+    rprint(table)
+
+
 _SCAFFOLD: dict[str, str] = {
     "tasks/example_task.yaml": (
         'name: example_task\n'
