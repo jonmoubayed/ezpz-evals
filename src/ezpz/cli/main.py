@@ -27,6 +27,17 @@ from ezpz.engine.aggregate import calibration, extras_rate, paired_compare, pipe
 from ezpz.engine.cache import RawResponseCache, cache_key
 from ezpz.engine.cost import estimate_cost
 from ezpz.engine.executor import Executor, normalize_mapped, score_fields
+from ezpz.datastore import (
+    ChecksumMismatch,
+    DatasetExists,
+    RcloneNotInstalled,
+    list_datasets,
+    load_data_config,
+    resolve_secrets,
+    s3_backend,
+)
+from ezpz.datastore import pull as datastore_pull
+from ezpz.datastore import push as datastore_push
 from ezpz.plugins import import_modules, load_plugins
 from ezpz.scorers import registry as scorer_registry
 from ezpz.store.blobs import BlobStore
@@ -44,6 +55,78 @@ def _bootstrap() -> None:
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
+
+
+data_app = typer.Typer(add_completion=False, help="share encrypted datasets across teammates")
+app.add_typer(data_app, name="data")
+
+
+def _backend_from_config(cfg, secrets):
+    """Build the rclone backend from config. Patched in tests to target a local backend."""
+    return s3_backend(cfg, secrets)
+
+
+def _data_ctx():
+    """Resolve (backend, passphrase, root) from cwd, or print + exit on any misconfiguration."""
+    root = str(Path.cwd())
+    cfg = load_data_config(root)
+    if cfg is None:
+        rprint("[red]no data: config found[/red] — add a data: section to ezpz.yaml")
+        raise typer.Exit(1)
+    try:
+        secrets = resolve_secrets(cfg)
+    except Exception as e:  # MissingEnvVar
+        var = getattr(e, "var", None)
+        rprint(f"[red]missing secret:[/red] set ${var}" if var else f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    backend = _backend_from_config(cfg, secrets)
+    return backend, secrets.passphrase, root
+
+
+@data_app.command("list")
+def data_list():
+    backend, passphrase, _root = _data_ctx()
+    try:
+        rows = list_datasets(backend, passphrase)
+    except RcloneNotInstalled as e:
+        rprint(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    if not rows:
+        rprint("[dim]no datasets in the remote yet[/dim]")
+        return
+    table = Table("name", "version", "pusher", "pushed_at")
+    for r in rows:
+        table.add_row(r.get("name", ""), r.get("version", ""), r.get("pusher", ""), r.get("pushed_at", ""))
+    rprint(table)
+
+
+@data_app.command("push")
+def data_push(ref: str = typer.Argument(..., help="dataset ref, e.g. invoices_v1@2")):
+    backend, passphrase, root = _data_ctx()
+    try:
+        datastore_push(root, ref, backend, passphrase)
+    except DatasetExists as e:
+        rprint(f"[red]refusing to push:[/red] {e}")
+        raise typer.Exit(1)
+    except (RcloneNotInstalled, FileNotFoundError, ValueError) as e:
+        rprint(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    rprint(f"[green]pushed[/green] {ref}")
+
+
+@data_app.command("pull")
+def data_pull(ref: str = typer.Argument(..., help="dataset ref, e.g. invoices_v1@2")):
+    backend, passphrase, root = _data_ctx()
+    try:
+        datastore_pull(root, ref, backend, passphrase)
+    except ChecksumMismatch as e:
+        rprint(f"[red]integrity check failed[/red] — {e}. Nothing was written.")
+        raise typer.Exit(1)
+    except (RcloneNotInstalled, ValueError) as e:
+        rprint(f"[red]{e}[/red]")
+        raise typer.Exit(1)
+    name = ref.split("@", 1)[0]
+    rprint(f"[green]pulled[/green] {ref} → datasets/{name}/")
 
 
 def _store_and_cache() -> tuple[SqliteStore, RawResponseCache]:
