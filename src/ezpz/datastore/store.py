@@ -94,7 +94,8 @@ def pull(root: str, ref: str, backend: Backend, passphrase: str) -> None:
     target = Path(root) / "datasets" / dref.name
 
     with rclone_session(backend, passphrase) as rc:
-        staging: Optional[Path] = Path(tempfile.mkdtemp(prefix="ezpz-pull-"))
+        staging = Path(tempfile.mkdtemp(prefix="ezpz-pull-"))
+        moved = False
         try:
             rc.sync_down(dref.prefix, str(staging))
             sums_path = staging / CHECKSUMS_NAME
@@ -110,9 +111,9 @@ def pull(root: str, ref: str, backend: Backend, passphrase: str) -> None:
             if target.exists():
                 shutil.rmtree(target)
             shutil.move(str(staging), str(target))               # atomic-ish replace
-            staging = None                                       # moved; don't rmtree
+            moved = True
         finally:
-            if staging is not None:
+            if not moved:
                 shutil.rmtree(staging, ignore_errors=True)
 
 
