@@ -170,7 +170,8 @@ def push_dataset(client: Any, dataset_dir: Path,
 
     summary: dict[str, Any] = {"pushed": [], "pushed_new": [], "refused_drift": [],
                                "in_sync": [], "export_uploaded": None}
-    for local in sorted((dataset_dir / "ground_truth").rglob("*.json")):
+    gt_dir = dataset_dir / "ground_truth"
+    for local in sorted(gt_dir.rglob("*.json") if gt_dir.exists() else []):
         rel = str(local.relative_to(dataset_dir))
         pinned = state["files"].get(rel)
         data = local.read_bytes()
@@ -179,7 +180,7 @@ def push_dataset(client: Any, dataset_dir: Path,
                                      mime="application/json")
             state["files"][rel] = {"id": meta["id"], "md5": meta["md5"], "size": len(data)}
             summary["pushed_new"].append(rel)
-        elif local_md5(local) == pinned["md5"]:
+        elif hashlib.md5(data).hexdigest() == pinned["md5"]:
             summary["in_sync"].append(rel)
         elif client.file_md5(pinned["id"]) != pinned["md5"]:
             summary["refused_drift"].append(rel)   # remote moved since our pull
@@ -189,10 +190,10 @@ def push_dataset(client: Any, dataset_dir: Path,
             summary["pushed"].append(rel)
 
     if export is not None:
-        name, data = export
+        export_name, export_bytes = export
         folder_id = to_folder or client.ensure_subfolder(state["folder_id"], "ezpz-exports")
-        client.upload_new(folder_id, name, data, mime="application/json")
-        summary["export_uploaded"] = name
+        client.upload_new(folder_id, export_name, export_bytes, mime="application/json")
+        summary["export_uploaded"] = export_name
 
     save_sync_state(dataset_dir, state)
     return summary

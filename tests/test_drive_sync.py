@@ -429,3 +429,18 @@ def test_push_without_state_raises(tmp_path):
     from ezpz.remotes.sync import push_dataset
     with pytest.raises(ValueError, match="drive pull"):
         push_dataset(_fake(), tmp_path / "nope")
+
+
+def test_push_docs_only_dataset_without_gt_dir(tmp_path):
+    """Regression: pushing a docs-only dataset (no ground_truth/ dir after pull)
+    must not raise, and an export upload must still work in that scenario."""
+    from ezpz.remotes.sync import pull_dataset, push_dataset
+    drive = FakeDrive(tree={"docs/inv-001.txt": b"doc only, no labels yet"})
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    assert not (ddir / "ground_truth").exists()
+
+    s = push_dataset(drive, ddir, export=("ezpz-export-x.json", b'{"run": {}}'))
+    assert s["pushed"] == [] and s["pushed_new"] == [] and s["refused_drift"] == []
+    assert s["export_uploaded"] == "ezpz-export-x.json"
+    assert ("fld-ezpz-exports", "ezpz-export-x.json") in drive.uploads
