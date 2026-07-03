@@ -36,6 +36,8 @@ QA/RAG later) and comparing tools/models on the same cohort.
 - Validate before spending money: `ezpz validate <experiment.yaml>`
 - Run: `ezpz run examples/experiments/extend_vs_gemini_vs_llamaindex.yaml --budget-usd 5`
 - Re-score a cached run (free): `ezpz score <run_id>`  ·  Compare: `ezpz compare <a> <b>`  ·  View: `ezpz view`
+- Share datasets (encrypted): `ezpz data push <name>@<ver>` · `ezpz data pull <name>@<ver>` · `ezpz data list`
+  — needs the `rclone` binary and an `ezpz.yaml` `data:` section (see `examples/ezpz.yaml`).
 
 ## Repo map (`src/ezpz/`)
 - `core/` — contracts (Pydantic): values, document, task, result, score, run. **Load-bearing; change deliberately.**

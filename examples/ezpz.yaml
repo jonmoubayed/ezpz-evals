@@ -1,0 +1,12 @@
+# examples/ezpz.yaml — copy to your project root as ezpz.yaml and edit.
+# This file is committed and MUST stay secret-free: it names env vars, never values.
+# Datasets are client-side encrypted (rclone crypt) before upload; the bucket provider
+# and GitHub never see plaintext contents OR filenames. Requires the `rclone` binary
+# (`brew install rclone`). Manage datasets with: ezpz data list | push name@ver | pull name@ver
+data:
+  endpoint: "https://<account>.r2.cloudflarestorage.com"   # any S3-compatible endpoint
+  bucket: "ezpz-datasets"
+  region: "auto"
+  access_key_env: "EZPZ_DATA_ACCESS_KEY"                    # each teammate: own bucket key
+  secret_key_env: "EZPZ_DATA_SECRET_KEY"
+  passphrase_env: "EZPZ_DATA_PASSPHRASE"                    # shared, in the team password manager
