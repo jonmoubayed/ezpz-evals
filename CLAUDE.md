@@ -37,6 +37,7 @@ QA/RAG later) and comparing tools/models on the same cohort.
 - Run: `ezpz run examples/experiments/extend_vs_gemini_vs_llamaindex.yaml --budget-usd 5`
 - Re-score a cached run (free): `ezpz score <run_id>`  ·  Compare: `ezpz compare <a> <b>`  ·  View: `ezpz view`
 - Triage a finished run: `ezpz triage <run_id>`
+- Drive sync: `ezpz drive pull/push/status` (extra: `.[gdrive]`, env `EZPZ_GDRIVE_CREDENTIALS`)
 
 ## Repo map (`src/ezpz/`)
 - `core/` — contracts (Pydantic): values, document, task, result, score, run. **Load-bearing; change deliberately.**
