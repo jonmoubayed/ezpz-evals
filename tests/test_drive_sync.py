@@ -163,3 +163,191 @@ def test_download_passes_supports_all_drives(monkeypatch):
     assert data == b"payload"
     assert captured["fileId"] == "file-1"
     assert captured.get("supportsAllDrives") is True
+
+
+# ---------------------------------------------------------------------------
+# pull_dataset tests (Task 3) — FakeDrive shared test double for Tasks 3-5
+# ---------------------------------------------------------------------------
+
+import hashlib  # noqa: E402
+
+
+def _md5(b: bytes) -> str:
+    return hashlib.md5(b).hexdigest()
+
+
+class FakeDrive:
+    """Dict-backed stand-in for DriveClient. Tree: relpath -> bytes (md5 derived)."""
+
+    def __init__(self, folder_id="root1", name="invoices_v1", tree=None):
+        self.folder = {"id": folder_id, "name": name}
+        self.tree: dict[str, bytes] = dict(tree or {})       # relpath -> content
+        self.ids: dict[str, str] = {p: f"id-{p}" for p in self.tree}
+        self.uploads: list[tuple[str, str]] = []             # (folder_id, name)
+        self.updates: list[str] = []                          # file_ids
+        self.subfolders: dict[str, str] = {"docs": "fld-docs", "ground_truth": "fld-gt"}
+
+    def resolve_folder(self, ref):
+        return dict(self.folder)
+
+    def list_tree(self, folder_id):
+        return {p: {"id": self.ids[p], "md5": _md5(b), "size": len(b), "mime": "text/plain"}
+                for p, b in self.tree.items()}
+
+    def download(self, file_id):
+        for p, i in self.ids.items():
+            if i == file_id:
+                return self.tree[p]
+        raise KeyError(file_id)
+
+    def file_md5(self, file_id):
+        for p, i in self.ids.items():
+            if i == file_id:
+                return _md5(self.tree[p])
+        return None
+
+    def update(self, file_id, data):
+        for p, i in self.ids.items():
+            if i == file_id:
+                self.tree[p] = data
+                self.updates.append(file_id)
+                return {"id": file_id, "md5": _md5(data)}
+        raise KeyError(file_id)
+
+    def upload_new(self, folder_id, name, data, mime="application/octet-stream"):
+        rel = {"fld-docs": "docs/", "fld-gt": "ground_truth/"}.get(folder_id, f"{folder_id}/") + name
+        self.tree[rel] = data
+        self.ids[rel] = f"id-{rel}"
+        self.uploads.append((folder_id, name))
+        return {"id": self.ids[rel], "md5": _md5(data)}
+
+    def ensure_subfolder(self, folder_id, name):
+        return self.subfolders.setdefault(name, f"fld-{name}")
+
+
+GT1 = b'{"fields": {"invoice_number": "INV-001"}}'
+
+
+def _fake(tree=None):
+    return FakeDrive(tree=tree or {
+        "docs/inv-001.txt": b"Invoice INV-001 total 219.00",
+        "docs/inv 002 FINAL.pdf": b"%PDF-fake",
+        "ground_truth/inv-001.json": GT1,
+        "notes.md": b"ignore me",
+    })
+
+
+def test_pull_materializes_dataset_and_manifest(tmp_path):
+    from ezpz.remotes.sync import load_sync_state, pull_dataset, read_manifest
+    drive = _fake()
+    s = pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    assert (ddir / "docs/inv-001.txt").read_bytes() == b"Invoice INV-001 total 219.00"
+    assert (ddir / "ground_truth/inv-001.json").read_bytes() == GT1
+    assert sorted(s["new"]) == ["docs/inv 002 FINAL.pdf", "docs/inv-001.txt",
+                                "ground_truth/inv-001.json"]
+    assert s["ignored"] == ["notes.md"]
+    recs = read_manifest(ddir)
+    assert recs["docs/inv-001.txt"]["slug"] == "inv-001"
+    assert recs["docs/inv-001.txt"]["ground_truth_path"] == "ground_truth/inv-001.json"
+    assert recs["docs/inv 002 FINAL.pdf"]["slug"] == "inv-002-final"
+    assert "ground_truth_path" not in recs["docs/inv 002 FINAL.pdf"]  # unlabeled
+    state = load_sync_state(ddir)
+    assert state["folder_id"] == "root1" and "docs/inv-001.txt" in state["files"]
+
+
+def test_repull_preserves_manifest_and_skips_local_modified(tmp_path):
+    from ezpz.remotes.sync import pull_dataset, read_manifest, write_manifest
+    drive = _fake()
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    recs = read_manifest(ddir)
+    recs["docs/inv-001.txt"]["tags"] = ["clean"]          # user enrichment survives re-pull
+    recs["docs/inv-001.txt"]["slug"] = "my-invoice"
+    write_manifest(ddir, recs)
+    (ddir / "ground_truth/inv-001.json").write_bytes(b'{"fields": {"invoice_number": "FIXED"}}')
+    drive.tree["ground_truth/inv-001.json"] = b'{"fields": {"invoice_number": "REMOTE"}}'
+    drive.tree["docs/inv-003.txt"] = b"new doc"
+    drive.ids["docs/inv-003.txt"] = "id-docs/inv-003.txt"
+
+    s = pull_dataset(drive, tmp_path, "root1")
+    assert s["skipped_local_modified"] == ["ground_truth/inv-001.json"]
+    assert (ddir / "ground_truth/inv-001.json").read_bytes().endswith(b'"FIXED"}}')  # untouched
+    assert "docs/inv-003.txt" in s["new"]
+    recs2 = read_manifest(ddir)
+    assert recs2["docs/inv-001.txt"]["tags"] == ["clean"]
+    assert recs2["docs/inv-001.txt"]["slug"] == "my-invoice"
+
+    s3 = pull_dataset(drive, tmp_path, "root1", force=True)
+    assert "ground_truth/inv-001.json" in s3["updated"]
+    assert (ddir / "ground_truth/inv-001.json").read_bytes().endswith(b'"REMOTE"}}')
+
+
+def test_prune_reports_then_deletes_only_unmodified(tmp_path):
+    from ezpz.remotes.sync import pull_dataset, read_manifest
+    drive = _fake()
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    del drive.tree["docs/inv 002 FINAL.pdf"], drive.ids["docs/inv 002 FINAL.pdf"]
+
+    s = pull_dataset(drive, tmp_path, "root1")            # no --prune: report only
+    assert s["gone_remote"] == ["docs/inv 002 FINAL.pdf"]
+    assert (ddir / "docs/inv 002 FINAL.pdf").exists()
+
+    s2 = pull_dataset(drive, tmp_path, "root1", prune=True)
+    assert s2["pruned"] == ["docs/inv 002 FINAL.pdf"]
+    assert not (ddir / "docs/inv 002 FINAL.pdf").exists()
+    assert "docs/inv 002 FINAL.pdf" not in read_manifest(ddir)
+
+
+# ---------------------------------------------------------------------------
+# Correction regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_gone_remote_pin_survives_for_later_prune(tmp_path):
+    """Regression: a no-prune pull must retain the gone-remote pin so a subsequent
+    prune pull can still verify 'unmodified vs pulled md5' and delete the file."""
+    from ezpz.remotes.sync import load_sync_state, pull_dataset
+    drive = _fake()
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    # Remove a doc (and its GT) from remote
+    del drive.tree["docs/inv-001.txt"], drive.ids["docs/inv-001.txt"]
+    del drive.tree["ground_truth/inv-001.json"], drive.ids["ground_truth/inv-001.json"]
+
+    # Middle pull: no prune -> pin must be retained in .drive.json
+    s1 = pull_dataset(drive, tmp_path, "root1")
+    assert "docs/inv-001.txt" in s1["gone_remote"]
+    state = load_sync_state(ddir)
+    assert "docs/inv-001.txt" in state["files"], "pin must survive no-prune gone_remote pull"
+
+    # Third pull: prune=True -> still prunes because pin was retained
+    s2 = pull_dataset(drive, tmp_path, "root1", prune=True)
+    assert "docs/inv-001.txt" in s2["pruned"]
+    assert not (ddir / "docs/inv-001.txt").exists()
+
+
+def test_gone_gt_prune_clears_ground_truth_path(tmp_path):
+    """Regression: when a GT file is pruned, its doc's manifest ground_truth_path key is dropped."""
+    from ezpz.remotes.sync import pull_dataset, read_manifest
+    drive = _fake()
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    recs = read_manifest(ddir)
+    assert recs["docs/inv-001.txt"]["ground_truth_path"] == "ground_truth/inv-001.json"
+
+    # Remove GT file from remote
+    del drive.tree["ground_truth/inv-001.json"], drive.ids["ground_truth/inv-001.json"]
+
+    # No-prune: GT reported as gone, pin retained, local file untouched
+    s = pull_dataset(drive, tmp_path, "root1")
+    assert "ground_truth/inv-001.json" in s["gone_remote"]
+    assert (ddir / "ground_truth/inv-001.json").exists()
+
+    # Prune: GT deleted, ground_truth_path cleared from doc's manifest record
+    s2 = pull_dataset(drive, tmp_path, "root1", prune=True)
+    assert "ground_truth/inv-001.json" in s2["pruned"]
+    assert not (ddir / "ground_truth/inv-001.json").exists()
+    recs2 = read_manifest(ddir)
+    assert "ground_truth_path" not in recs2.get("docs/inv-001.txt", {})
