@@ -157,11 +157,21 @@ ezpz drive pull <folder-id-or-url>
 # Upload locally-modified GT; optionally attach a run export
 ezpz drive push [--run <run_id>]
 
-# Three-way status: in_sync | local_modified | remote_changed | conflict | remote_new
+# Three-way status: in_sync | local_modified | remote_changed | conflict | untracked_local | remote_new
 ezpz drive status
 ```
 
 `push` performs a **per-file drift check**: if a teammate changed a GT file on Drive since your last pull, your local edit is refused and you're asked to re-pull first — your copy is never silently clobbered. `--dataset` selects a specific dataset when you have more than one in `datasets/`.
+
+`.drive.json` records the folder id, subfolder ids, and per-file md5 pins from your last pull. It contains no secrets — commit it or gitignore it, per your team's preference.
+
+**GT naming rule:** `ground_truth/<exact doc filename stem>.json` — e.g. `docs/inv 002 FINAL.pdf` → `ground_truth/inv 002 FINAL.json`. Naming after a slug (`inv-002-final.json`) is valid on Drive but is NEVER linked to the doc and will never score. `push` warns when it detects this.
+
+**Status states:** `in_sync` | `local_modified` | `remote_changed` | `conflict` | `untracked_local` | `remote_new`.
+
+**Conflict buckets in pull/push output:**
+- `duplicates` — two files share the same name in a Drive folder; resolve the naming conflict in Drive before pulling.
+- `failed` — a file failed to download/upload (network or permissions); remaining files continue and the command exits 1.
 
 ## CI regression gating
 
