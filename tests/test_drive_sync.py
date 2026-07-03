@@ -218,6 +218,8 @@ class FakeDrive:
     def file_md5(self, file_id):
         for p, i in self.ids.items():
             if i == file_id:
+                if p in self.fail_paths:
+                    raise RuntimeError("boom")
                 return _md5(self.tree[p])
         return None
 
@@ -585,6 +587,45 @@ def test_push_failed_file_pushed_on_retry(tmp_path):
     s2 = push_dataset(drive, ddir)
     assert ("ground_truth/inv-001.json" in s2["pushed"] or
             "ground_truth/inv-001.json" in s2["pushed_new"])
+
+
+def test_push_drift_check_error_contained_and_pins_persist(tmp_path):
+    """F1 residual: a transient error on the file_md5 drift-check GET must not abort
+    push. It routes to summary["failed"], other files still push AND pin (state saved),
+    and once the failure clears the file updates in place (no duplicate upload)."""
+    from ezpz.remotes.sync import load_sync_state, pull_dataset, push_dataset
+    drive = FakeDrive(tree={
+        "docs/inv-001.txt": b"doc-a",
+        "docs/inv-002.txt": b"doc-b",
+        "ground_truth/inv-001.json": b'{"fields": {"a": 1}}',
+        "ground_truth/inv-002.json": b'{"fields": {"b": 1}}',
+    })
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    # Both GT files edited locally -> both take the update path (pinned, md5 differs).
+    (ddir / "ground_truth/inv-001.json").write_bytes(b'{"fields": {"a": 2}}')
+    (ddir / "ground_truth/inv-002.json").write_bytes(b'{"fields": {"b": 2}}')
+    # inv-001's drift-check GET blows up; inv-002 pushes cleanly.
+    drive.fail_paths.add("ground_truth/inv-001.json")
+
+    s = push_dataset(drive, ddir)
+    assert s["pushed"] == ["ground_truth/inv-002.json"]        # clean file pushed
+    assert any("inv-001.json" in f for f, _ in s["failed"])    # failing file contained
+    assert drive.tree["ground_truth/inv-001.json"] == b'{"fields": {"a": 1}}'  # not clobbered
+
+    # save_sync_state ran despite the failure: the clean file's NEW pin persisted.
+    state = load_sync_state(ddir)
+    assert state["files"]["ground_truth/inv-002.json"]["md5"] == _md5(b'{"fields": {"b": 2}}')
+    # The failed file kept its OLD pin (no stale/lost pin).
+    assert state["files"]["ground_truth/inv-001.json"]["md5"] == _md5(b'{"fields": {"a": 1}}')
+
+    # Second push once the failure clears: the file UPDATES in place — no duplicate upload.
+    drive.fail_paths.discard("ground_truth/inv-001.json")
+    uploads_before = list(drive.uploads)
+    s2 = push_dataset(drive, ddir)
+    assert s2["pushed"] == ["ground_truth/inv-001.json"]
+    assert s2["pushed_new"] == []
+    assert drive.uploads == uploads_before  # no new upload_new -> no duplicate GT created
 
 
 # ---- F2: empty first pull ----

@@ -189,27 +189,29 @@ def push_dataset(client: Any, dataset_dir: Path,
         rel = local.relative_to(dataset_dir).as_posix()  # F8: posix paths on all platforms
         pinned = state["files"].get(rel)
         data = local.read_bytes()
-        if pinned is None:
-            if state.get("gt_folder_id") is None:  # F4: create folder on demand (push-only)
-                state["gt_folder_id"] = client.ensure_subfolder(state["folder_id"], "ground_truth")
-            try:  # F1
+        # F1: one try/except wraps the WHOLE per-file body — the drift-check GET
+        # (file_md5) and every upload/update branch — so a transient error on any of
+        # them routes to summary["failed"] and leaves that file's old pin intact,
+        # instead of aborting the loop and stranding pins set for earlier files.
+        try:
+            if pinned is None:
+                if state.get("gt_folder_id") is None:  # F4: create folder on demand (push-only)
+                    state["gt_folder_id"] = client.ensure_subfolder(
+                        state["folder_id"], "ground_truth")
                 meta = client.upload_new(state["gt_folder_id"], local.name, data,
                                          mime="application/json")
                 state["files"][rel] = {"id": meta["id"], "md5": meta["md5"], "size": len(data)}
                 summary["pushed_new"].append(rel)
-            except Exception as e:
-                summary["failed"].append((rel, str(e)))
-        elif hashlib.md5(data).hexdigest() == pinned["md5"]:
-            summary["in_sync"].append(rel)
-        elif client.file_md5(pinned["id"]) != pinned["md5"]:
-            summary["refused_drift"].append(rel)   # remote moved since our pull
-        else:
-            try:  # F1
+            elif hashlib.md5(data).hexdigest() == pinned["md5"]:
+                summary["in_sync"].append(rel)
+            elif client.file_md5(pinned["id"]) != pinned["md5"]:
+                summary["refused_drift"].append(rel)   # remote moved since our pull
+            else:
                 meta = client.update(pinned["id"], data)
                 state["files"][rel] = {"id": pinned["id"], "md5": meta["md5"], "size": len(data)}
                 summary["pushed"].append(rel)
-            except Exception as e:
-                summary["failed"].append((rel, str(e)))
+        except Exception as e:
+            summary["failed"].append((rel, str(e)))
 
     # F7: detect new GT files whose stem matches no doc stem (naming trap)
     doc_stems = {Path(r).stem for r in state["files"] if r.startswith("docs/")}
