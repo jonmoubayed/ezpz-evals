@@ -351,3 +351,81 @@ def test_gone_gt_prune_clears_ground_truth_path(tmp_path):
     assert not (ddir / "ground_truth/inv-001.json").exists()
     recs2 = read_manifest(ddir)
     assert "ground_truth_path" not in recs2.get("docs/inv-001.txt", {})
+
+
+# ---------------------------------------------------------------------------
+# push_dataset and dataset_status tests (Task 4)
+# ---------------------------------------------------------------------------
+
+
+def test_push_gt_drift_check_and_new_labels(tmp_path):
+    from ezpz.remotes.sync import pull_dataset, push_dataset
+    drive = _fake()
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+
+    (ddir / "ground_truth/inv-001.json").write_bytes(b'{"fields": {"invoice_number": "FIXED"}}')
+    (ddir / "ground_truth/inv-002-final.json").write_bytes(b'{"fields": {}}')  # new local label
+
+    s = push_dataset(drive, ddir)
+    assert s["pushed"] == ["ground_truth/inv-001.json"]
+    assert s["pushed_new"] == ["ground_truth/inv-002-final.json"]
+    assert drive.tree["ground_truth/inv-001.json"].endswith(b'"FIXED"}}')
+    assert ("fld-gt", "inv-002-final.json") in [(f, n) for f, n in drive.uploads]
+
+    s2 = push_dataset(drive, ddir)  # idempotent: everything now in sync
+    assert s2["pushed"] == [] and s2["pushed_new"] == []
+
+
+def test_push_refuses_remote_drift_per_file(tmp_path):
+    from ezpz.remotes.sync import load_sync_state, pull_dataset, push_dataset
+    drive = _fake()
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    (ddir / "ground_truth/inv-001.json").write_bytes(b'{"fields": {"invoice_number": "MINE"}}')
+    drive.tree["ground_truth/inv-001.json"] = b'{"fields": {"invoice_number": "TEAMMATE"}}'
+
+    s = push_dataset(drive, ddir)
+    assert s["refused_drift"] == ["ground_truth/inv-001.json"]
+    assert drive.tree["ground_truth/inv-001.json"].endswith(b'"TEAMMATE"}}')  # not clobbered
+    assert drive.updates == []
+    pinned = load_sync_state(ddir)["files"]["ground_truth/inv-001.json"]
+    assert pinned["md5"] != _md5(b'{"fields": {"invoice_number": "MINE"}}')  # pin unchanged
+
+
+def test_push_export_lands_in_exports_folder(tmp_path):
+    from ezpz.remotes.sync import pull_dataset, push_dataset
+    drive = _fake()
+    pull_dataset(drive, tmp_path, "root1")
+    s = push_dataset(drive, tmp_path / "invoices_v1",
+                     export=("ezpz-export-abc123.json", b'{"run": {}}'))
+    assert s["export_uploaded"] == "ezpz-export-abc123.json"
+    assert ("fld-ezpz-exports", "ezpz-export-abc123.json") in drive.uploads
+
+
+def test_status_classifies_all_states(tmp_path):
+    from ezpz.remotes.sync import dataset_status, pull_dataset
+    drive = _fake()
+    pull_dataset(drive, tmp_path, "root1")
+    ddir = tmp_path / "invoices_v1"
+    (ddir / "ground_truth/inv-001.json").write_bytes(b'{"fields": {"x": 1}}')      # local_modified
+    (ddir / "ground_truth/inv-002-final.json").write_bytes(b"{}")                   # untracked_local
+    drive.tree["docs/inv-001.txt"] = b"remote edit"                                 # remote_changed
+    drive.tree["docs/inv-004.txt"] = b"brand new"                                   # remote_new
+    drive.ids["docs/inv-004.txt"] = "id-docs/inv-004.txt"
+
+    st = dataset_status(drive, ddir)
+    assert st["ground_truth/inv-001.json"] == "local_modified"
+    assert st["ground_truth/inv-002-final.json"] == "untracked_local"
+    assert st["docs/inv-001.txt"] == "remote_changed"
+    assert st["docs/inv-004.txt"] == "remote_new"
+    assert st["docs/inv 002 FINAL.pdf"] == "in_sync"
+
+    drive.tree["ground_truth/inv-001.json"] = b'{"fields": {"y": 2}}'               # both moved
+    assert dataset_status(drive, ddir)["ground_truth/inv-001.json"] == "conflict"
+
+
+def test_push_without_state_raises(tmp_path):
+    from ezpz.remotes.sync import push_dataset
+    with pytest.raises(ValueError, match="drive pull"):
+        push_dataset(_fake(), tmp_path / "nope")

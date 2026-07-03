@@ -155,3 +155,76 @@ def pull_dataset(
         "files": files_state,
     })
     return summary
+
+
+def push_dataset(client: Any, dataset_dir: Path,
+                 export: tuple[str, bytes] | None = None,
+                 to_folder: str | None = None) -> dict:
+    """Upload locally-modified GT (per-file drift check) and optionally a run export.
+
+    A file whose Drive copy changed since our pull is REFUSED (re-pull first) — never
+    clobber a teammate's re-label. Source docs are pull-only by design."""
+    state = load_sync_state(dataset_dir)
+    if state is None:
+        raise ValueError(f"{dataset_dir} has no {SYNC_FILE} — run `ezpz drive pull` first")
+
+    summary: dict[str, Any] = {"pushed": [], "pushed_new": [], "refused_drift": [],
+                               "in_sync": [], "export_uploaded": None}
+    for local in sorted((dataset_dir / "ground_truth").rglob("*.json")):
+        rel = str(local.relative_to(dataset_dir))
+        pinned = state["files"].get(rel)
+        data = local.read_bytes()
+        if pinned is None:
+            meta = client.upload_new(state["gt_folder_id"], local.name, data,
+                                     mime="application/json")
+            state["files"][rel] = {"id": meta["id"], "md5": meta["md5"], "size": len(data)}
+            summary["pushed_new"].append(rel)
+        elif local_md5(local) == pinned["md5"]:
+            summary["in_sync"].append(rel)
+        elif client.file_md5(pinned["id"]) != pinned["md5"]:
+            summary["refused_drift"].append(rel)   # remote moved since our pull
+        else:
+            meta = client.update(pinned["id"], data)
+            state["files"][rel] = {"id": pinned["id"], "md5": meta["md5"], "size": len(data)}
+            summary["pushed"].append(rel)
+
+    if export is not None:
+        name, data = export
+        folder_id = to_folder or client.ensure_subfolder(state["folder_id"], "ezpz-exports")
+        client.upload_new(folder_id, name, data, mime="application/json")
+        summary["export_uploaded"] = name
+
+    save_sync_state(dataset_dir, state)
+    return summary
+
+
+def dataset_status(client: Any, dataset_dir: Path) -> dict[str, str]:
+    """Three-way classification; read-only. States: in_sync | local_modified |
+    remote_changed | conflict | untracked_local | remote_new."""
+    state = load_sync_state(dataset_dir)
+    if state is None:
+        raise ValueError(f"{dataset_dir} has no {SYNC_FILE} — run `ezpz drive pull` first")
+    remote = client.list_tree(state["folder_id"])
+
+    out: dict[str, str] = {}
+    local_files = {str(p.relative_to(dataset_dir))
+                   for d in ("docs", "ground_truth") if (dataset_dir / d).exists()
+                   for p in (dataset_dir / d).rglob("*") if p.is_file()}
+    for rel in sorted(local_files | {r for r in remote if r.startswith(_SYNC_DIRS)}):
+        pinned = state["files"].get(rel)
+        local = dataset_dir / rel
+        rmeta = remote.get(rel)
+        if pinned is None:
+            out[rel] = "untracked_local" if local.exists() else "remote_new"
+            continue
+        local_moved = local.exists() and local_md5(local) != pinned["md5"]
+        remote_moved = rmeta is not None and rmeta["md5"] != pinned["md5"]
+        if local_moved and remote_moved:
+            out[rel] = "conflict"
+        elif local_moved:
+            out[rel] = "local_modified"
+        elif remote_moved or rmeta is None:
+            out[rel] = "remote_changed"
+        else:
+            out[rel] = "in_sync"
+    return out
