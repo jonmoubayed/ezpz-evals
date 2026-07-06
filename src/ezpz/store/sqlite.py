@@ -396,6 +396,20 @@ class SqliteStore:
         }
 
 
+def load_export(path: str) -> dict:
+    """Inverse of SqliteStore.export: reconstruct canonical objects from an export JSON file.
+    Raises ValueError for files that are not ezpz exports (missing top-level keys)."""
+    data = json.loads(Path(path).read_text())
+    missing = {"run", "results", "scores"} - set(data)
+    if missing:
+        raise ValueError(f"not an ezpz export file (missing {sorted(missing)}): {path}")
+    return {
+        "run": Run.model_validate(data["run"]),
+        "results": [ExtractionResult.model_validate(r) for r in data["results"]],
+        "scores": [FieldScore.model_validate(s) for s in data["scores"]],
+    }
+
+
 def _jsonable(value: Any) -> Any:
     """JSON-safe view of a canonical value for storage (display/debug only; never re-scored).
 
