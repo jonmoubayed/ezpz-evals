@@ -463,7 +463,7 @@ def gate(
     sample: int = typer.Option(None, help="run on N docs"),
 ):
     """Run an experiment and gate on regression vs a committed baseline (CI entry point).
-    Exit codes: 0 pass/report-only · 2 gate failed · 3 no verdict (budget refusal)."""
+    Exit codes: 0 pass/report-only · 2 gate failed · 3 no verdict (budget refusal or bad baseline)."""
     from ezpz.cli.gate_md import format_gate_report
     from ezpz.engine.gate import gate_verdict
     from ezpz.store.sqlite import load_export
@@ -481,7 +481,16 @@ def gate(
     baseline_scores: list = []
     baseline_run_id = None
     if Path(baseline).exists():
-        loaded = load_export(baseline)
+        try:
+            loaded = load_export(baseline)
+        except (ValueError, json.JSONDecodeError) as exc:
+            if json_out:
+                print(json.dumps(
+                    {"no_verdict": "bad_baseline", "baseline": baseline, "error": str(exc)}
+                ))
+            else:
+                rprint(f"[red]bad baseline file:[/red] {baseline} — {exc}")
+            raise typer.Exit(3)
         baseline_scores = loaded["scores"]
         baseline_run_id = loaded["run"].run_id
     verdict = gate_verdict(summary, scores, baseline_scores, fail_under, max_regression)

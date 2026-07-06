@@ -49,3 +49,21 @@ def test_budget_refusal_exits_3(tmp_path, monkeypatch):
     assert result.exit_code == 3
     payload = json.loads(result.output.strip().splitlines()[-1])
     assert payload["no_verdict"] == "budget"
+
+
+def test_corrupt_baseline_exits_3(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    bad = tmp_path / "baseline.json"
+    bad.write_text('{"not": "an export"}')
+    result = runner.invoke(app, ["gate", SMOKE, "--json", "--baseline", str(bad)])
+    assert result.exit_code == 3
+    payload = json.loads(result.output.strip().splitlines()[-1])
+    assert payload["no_verdict"] == "bad_baseline"
+
+
+def test_unparseable_baseline_exits_3(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    bad = tmp_path / "baseline.json"
+    bad.write_text("{{{not json")
+    result = runner.invoke(app, ["gate", SMOKE, "--json", "--baseline", str(bad)])
+    assert result.exit_code == 3
