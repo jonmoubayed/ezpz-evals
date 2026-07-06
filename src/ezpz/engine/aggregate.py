@@ -206,46 +206,48 @@ def _conf_pairs(scores, results) -> dict[str, list[tuple[float, float, str]]]:
     return by_pipe
 
 
+def _sweep_points(pairs: list[tuple[float, float, str]]) -> list[dict]:
+    """Ascending unique-confidence sweep: one {threshold, automation_rate, precision, n} per candidate."""
+    total = len(pairs)
+    points = []
+    for t in sorted({c for c, _, _ in pairs}):
+        kept = [p for c, p, _ in pairs if c >= t]
+        points.append({
+            "threshold": round(t, 4),
+            "automation_rate": round(len(kept) / total, 4),
+            "precision": round(sum(kept) / len(kept), 4),
+            "n": len(kept),
+        })
+    return points
+
+
 def threshold_sweep(scores, results) -> dict[str, list[dict]]:
     """Per pipeline, the automation-rate/precision curve over the UNIQUE emitted confidence
     values as candidate thresholds (exact sweep, no binning — per-run cell counts are small).
     Each point: auto-accept every field with conf >= threshold."""
     out: dict[str, list[dict]] = {}
     for pid, pairs in _conf_pairs(scores, results).items():
-        total = len(pairs)
-        points = []
-        for t in sorted({c for c, _, _ in pairs}):
-            kept = [p for c, p, _ in pairs if c >= t]
-            points.append({
-                "threshold": round(t, 4),
-                "automation_rate": round(len(kept) / total, 4),
-                "precision": round(sum(kept) / len(kept), 4),
-                "n": len(kept),
-            })
-        out[pid] = points
+        out[pid] = _sweep_points(pairs)
     return out
 
 
 def _recommend_one(pairs: list[tuple[float, float, str]], target: float) -> dict:
     """Lowest threshold whose precision >= target (lowest maximizes automation); if unreachable,
     {'threshold': None, 'best': <highest-precision point>} so the honest answer is visible."""
-    total = len(pairs)
+    if not pairs:
+        return {"threshold": None, "target": target, "best": None, "n": 0}
+    thresholds = sorted({c for c, _, _ in pairs})
+    points = _sweep_points(pairs)
     best: "dict | None" = None
-    for t in sorted({c for c, _, _ in pairs}):
-        kept = [p for c, p, _ in pairs if c >= t]
-        prec = sum(kept) / len(kept)
-        point = {
-            "threshold": round(t, 4),
-            "automation_rate": round(len(kept) / total, 4),
-            "precision": round(prec, 4),
-            "n": len(kept),
-        }
+    for t, point in zip(thresholds, points):
         if best is None or point["precision"] > best["precision"]:
             best = point
+        kept = [p for c, p, _ in pairs if c >= t]
+        prec = sum(kept) / len(kept)
         if prec >= target:
             lo, hi = bootstrap_ci(kept)
             return {**point, "ci_low": lo, "ci_high": hi, "target": target}
-    return {"threshold": None, "target": target, "best": best, "n": total}
+    return {"threshold": None, "target": target, "best": best, "n": len(pairs)}
 
 
 def recommend_threshold(
