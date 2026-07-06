@@ -181,16 +181,63 @@ ezpz drive status
 
 ## CI regression gating
 
-`run` prints a pre-run cost estimate, emits machine-readable output, and returns meaningful exit
-codes, so a holdout experiment can gate a build:
+`ezpz gate` runs a holdout experiment and gates the build against a **committed baseline** — an
+exported run checked into the repo (`evals/baseline.json`). It compares this run's accuracy to the
+baseline per pipeline (matched by `config_hash`, so config *is* identity), and honours an absolute
+floor and a noise-aware regression bound:
 
 ```
-ezpz validate experiments/holdout.yaml                          # lint before spending (exit 1 on error)
-ezpz run      experiments/holdout.yaml --budget-usd 5 --json --fail-under 0.85
-#   exit 0: every pipeline ≥ 85% accuracy   ·   exit 2: a pipeline regressed below the gate
-#   --budget-usd refuses to start if the estimate exceeds the cap, and stops early if actual
-#   spend does.  Unchanged cells are cache hits (free), so re-runs cost nothing.
+ezpz validate experiments/holdout.yaml                          # lint before spending (exit 1)
+ezpz gate     experiments/holdout.yaml --baseline evals/baseline.json \
+              --budget-usd 5 --fail-under 0.85 --max-regression 0.03 --md-out gate.md --json
 ```
+
+| exit | meaning |
+| ---- | ------- |
+| `0`  | pass — every pipeline clears the floor and is within noise of baseline (or **report-only**: no baseline committed yet) |
+| `2`  | gate failed — a pipeline dropped below `--fail-under`, or regressed more than `--max-regression` beyond its CI |
+| `3`  | no verdict — `--budget-usd` refused the run (estimate over cap), or the baseline file is missing/unreadable |
+
+`--md-out` writes a GitHub-flavored report; `--json` prints the machine-readable verdict to stdout.
+Unchanged cells are cache hits (free), so re-runs cost nothing.
+
+**Promote a baseline** deliberately (a reviewable commit), never silently:
+
+```
+ezpz baseline promote <run_id> --out evals/baseline.json       # export a good run as the new baseline
+git add evals/baseline.json && git commit -m "chore(evals): bump baseline"
+```
+
+### GitHub Action
+
+The composite action wraps the above for PRs — install, run the gate, post a sticky report comment,
+and fail the check on regression:
+
+```yaml
+# .github/workflows/eval-gate.yml (in your repo)
+jobs:
+  eval-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: jonmoubayed/ezpz-evals/action@v1
+        with:
+          experiment: experiments/holdout.yaml
+          baseline: evals/baseline.json
+          budget-usd: "5"
+          fail-under: "0.85"
+          max-regression: "0.03"
+          extras: anthropic,gemini          # adapter SDKs your experiment needs
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+```
+
+The action exposes `verdict` (`pass`/`fail`/`no-verdict`) and `report-path` outputs. **Fork-PR
+caveat:** GitHub withholds secrets from `pull_request` runs opened from forks, so the run can't reach
+paid providers there — gate on `push`/`pull_request_target` (with the usual care) or a same-repo
+branch flow, and keep fork PRs on the free `fake` adapter. See
+[`docs/ci-recipes.md`](docs/ci-recipes.md) for the baseline-refresh workflow.
 
 ## Suggested build order
 

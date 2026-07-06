@@ -38,6 +38,7 @@ QA/RAG later) and comparing tools/models on the same cohort.
 - Re-score a cached run (free): `ezpz score <run_id>`  ·  Compare: `ezpz compare <a> <b>`  ·  View: `ezpz view`
 - Analyze runs: `ezpz analyze <run_id>`  ·  threshold rec: `ezpz analyze <run> --target-precision 0.99`
 - Triage a finished run: `ezpz triage <run_id>`
+- CI gate: `ezpz gate <exp> --baseline evals/baseline.json --budget-usd 5 --fail-under 0.85` (exit 0 pass/report-only · 2 regressed · 3 no verdict) · promote a baseline: `ezpz baseline promote <run_id> --out evals/baseline.json` · composite Action in `action/` (see `docs/ci-recipes.md`)
 - Drive sync: `ezpz drive pull/push/status` (extra: `.[gdrive]`, env `EZPZ_GDRIVE_CREDENTIALS`)
 - Share datasets (encrypted): `ezpz data push <name>@<ver>` · `ezpz data pull <name>@<ver>` · `ezpz data list`
   — needs the `rclone` binary and an `ezpz.yaml` `data:` section (see `examples/ezpz.yaml`).
