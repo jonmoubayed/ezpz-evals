@@ -115,6 +115,8 @@ const App = (() => {
     } else if (state.view === 'analyze') {
       data.analyze = await api('/api/analyze', { run });
       data.cost = await api('/api/cost', { run });
+      if (data.thrTarget === undefined) data.thrTarget = 0.99;
+      data.thresholds = await api('/api/thresholds', { run, target: data.thrTarget });
     } else if (state.view === 'climb') {
       const [tr, pr, hi] = await Promise.all([
         api('/api/climb/triage', { run, limit: 50 }),
@@ -676,6 +678,43 @@ const App = (() => {
           </div>
         </div>
       </div>
+      ${thresholdPanel()}
+    </div>`;
+  }
+
+  function thresholdPanel() {
+    const t = data.thresholds;
+    if (!t) return '';
+    const rows = t.pipelines.map(p => {
+      const r = p.rec || {};
+      if (!r.n) return `<div style="display:flex; gap:10px; padding:9px 0; border-bottom:1px solid var(--line2); font-size:11px;"><div style="flex:1; color:var(--fg2);">${esc(p.pipeline)}</div><div style="color:var(--fg4);">no confidence emitted</div></div>`;
+      // sweep curve: automation_rate (x) vs precision (y), recommended point marked
+      const pts = p.sweep.map(s => `${(s.automation_rate * 100).toFixed(1)},${(100 - s.precision * 100).toFixed(1)}`).join(' ');
+      const mark = r.threshold != null
+        ? `<circle cx="${(r.automation_rate * 100).toFixed(1)}" cy="${(100 - r.precision * 100).toFixed(1)}" r="2.5" fill="var(--cor)"/>` : '';
+      const verdict = r.threshold != null
+        ? `auto-accept <b>≥${r.threshold.toFixed(2)}</b> → ${(r.automation_rate * 100).toFixed(0)}% automation at ${(r.precision * 100).toFixed(1)}% precision [${(r.ci_low * 100).toFixed(1)}, ${(r.ci_high * 100).toFixed(1)}] · n=${r.n}`
+        : `target unreachable — best ${(r.best.precision * 100).toFixed(1)}% precision at ${(r.best.automation_rate * 100).toFixed(0)}% automation`;
+      const fields = (r.per_field || []).map(f => f.unreliable
+        ? `<span style="font-size:9.5px; color:var(--fg4); background:var(--panel2); padding:2px 6px; border-radius:3px; margin-right:5px;">${esc(f.field)} n=${f.n} ⚠</span>`
+        : `<span style="font-size:9.5px; color:var(--fg2); background:var(--panel2); padding:2px 6px; border-radius:3px; margin-right:5px;">${esc(f.field)} ≥${f.threshold != null ? f.threshold.toFixed(2) : '—'}</span>`).join('');
+      return `<div style="display:flex; gap:14px; align-items:center; padding:11px 0; border-bottom:1px solid var(--line2);">
+        <div style="width:130px; font-size:11px; color:var(--fg2);">${esc(p.pipeline)}</div>
+        <svg viewBox="0 0 100 100" preserveAspectRatio="none" style="width:120px; height:44px; background:var(--panel2); border-radius:4px;"><polyline points="${pts}" fill="none" stroke="var(--ac)" stroke-width="2" vector-effect="non-scaling-stroke"/>${mark}</svg>
+        <div style="flex:1;"><div style="font-size:11px; color:var(--fg);">${verdict}</div><div style="margin-top:5px;">${fields}</div></div>
+      </div>`;
+    }).join('');
+    return `<div style="background:var(--panel); border:1px solid var(--line); border-radius:8px; padding:18px; margin-top:16px;">
+      <div style="display:flex; justify-content:space-between; align-items:baseline; margin-bottom:4px;">
+        <span style="font-size:13px; font-weight:600; color:var(--fg);">Automation</span>
+        <label style="font-size:10.5px; color:var(--fg3);">target precision
+          <input id="thr-target" type="number" min="0.5" max="1" step="0.005" value="${data.thrTarget}"
+            style="width:64px; margin-left:6px; background:var(--panel2); color:var(--fg); border:1px solid var(--line); border-radius:4px; padding:2px 5px; font-size:11px;"
+            onchange="App.setThrTarget(this.value)"/>
+        </label>
+      </div>
+      <p style="margin:0 0 12px; font-size:11px; color:var(--fg3);">confidence threshold to auto-accept at — curve: automation rate (x) vs precision (y)</p>
+      ${rows || emptyRow('no pipelines')}
     </div>`;
   }
 
@@ -1272,6 +1311,11 @@ const App = (() => {
     },
     onSample(val) { state.sampleN = +val; patchBudget(); },
     onCap(val) { state.budgetCap = +val; patchBudget(); },
+    async setThrTarget(val) {
+      data.thrTarget = Math.min(1, Math.max(0.5, parseFloat(val) || 0.99));
+      data.thresholds = await api('/api/thresholds', { run: state.runId, target: data.thrTarget });
+      render();
+    },
     copyCommand(cmd) {
       const text = cmd.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&amp;/g, '&');
       navigator.clipboard && navigator.clipboard.writeText(text);
