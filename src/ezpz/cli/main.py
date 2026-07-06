@@ -28,6 +28,7 @@ from ezpz.engine.aggregate import (
     extras_rate,
     paired_compare,
     pipeline_summary,
+    recommend_threshold,
 )
 from ezpz.engine.cache import RawResponseCache
 from ezpz.engine.cost import estimate_cost
@@ -463,7 +464,12 @@ def compare(run_a: str, run_b: str):
 
 
 @app.command()
-def analyze(run_id: str):
+def analyze(
+    run_id: str,
+    target_precision: float = typer.Option(
+        0.99, help="target precision among auto-accepted fields (threshold recommendation)"
+    ),
+):
     """Strategy diagnostics (reads SQLite; re-runs nothing): confidence calibration — accuracy among
     the most-confident predictions vs overall — and rates of boolean strategy flags (e.g. escalation)."""
     store = SqliteStore()
@@ -500,6 +506,30 @@ def analyze(run_id: str):
             row.append(f"{rate:.0%}" if rate is not None else "—")
         table.add_row(*row)
     rprint(table)
+
+    # Automation-threshold recommendation (spec: Phase A)
+    recs = recommend_threshold(scores, results, target_precision=target_precision)
+    t2 = Table(title=f"automation threshold — target {target_precision:.0%} precision")
+    for col in ("pipeline", "threshold", "automation", "precision", "95% CI", "n"):
+        t2.add_column(col, justify="right" if col != "pipeline" else "left")
+    for pc in run.pipelines:
+        rec = recs.get(pc.config_hash, {"n": 0})
+        label = pc.config.get("label") or pc.adapter
+        if not rec.get("n"):
+            t2.add_row(label, "—", "—", "—", "—", "0 (no confidence emitted)")
+        elif rec.get("threshold") is None:
+            best = rec.get("best") or {}
+            t2.add_row(label, "unreachable",
+                       f"{best.get('automation_rate', 0):.0%}",
+                       f"best {best.get('precision', 0):.1%}", "—", str(rec["n"]))
+        else:
+            t2.add_row(label, f"≥{rec['threshold']:.2f}",
+                       f"{rec['automation_rate']:.0%}", f"{rec['precision']:.1%}",
+                       f"[{rec['ci_low']:.1%}, {rec['ci_high']:.1%}]", str(rec["n"]))
+    rprint(t2)
+    for pid, rec in recs.items():
+        for w in rec.get("warnings", []):
+            rprint(f"[yellow]⚠ {w}[/yellow]")
 
 
 @app.command()

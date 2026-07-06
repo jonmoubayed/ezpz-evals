@@ -190,6 +190,98 @@ def calibration_buckets(scores, results, n_bins: int = 5) -> list[dict]:
     return out
 
 
+def _conf_pairs(scores, results) -> dict[str, list[tuple[float, float, str]]]:
+    """Per pipeline: (confidence, pass01, field) for every score whose field emitted confidence.
+    Same (doc_id, pipeline_id, field) join as `calibration`."""
+    conf = {
+        (r.doc_id, r.pipeline_id, name): fv.confidence
+        for r in results for name, fv in r.fields.items()
+    }
+    by_pipe: dict[str, list[tuple[float, float, str]]] = defaultdict(list)
+    for s in scores:
+        c = conf.get((s.doc_id, s.pipeline_id, s.field))
+        if c is None:
+            continue
+        by_pipe[s.pipeline_id].append((c, 1.0 if s.passed else 0.0, s.field))
+    return by_pipe
+
+
+def _sweep_points(pairs: list[tuple[float, float, str]]) -> list[dict]:
+    """Ascending unique-confidence sweep: one {threshold, automation_rate, precision, n} per candidate."""
+    total = len(pairs)
+    points = []
+    for t in sorted({c for c, _, _ in pairs}):
+        kept = [p for c, p, _ in pairs if c >= t]
+        points.append({
+            "threshold": round(t, 4),
+            "automation_rate": round(len(kept) / total, 4),
+            "precision": round(sum(kept) / len(kept), 4),
+            "n": len(kept),
+        })
+    return points
+
+
+def threshold_sweep(scores, results) -> dict[str, list[dict]]:
+    """Per pipeline, the automation-rate/precision curve over the UNIQUE emitted confidence
+    values as candidate thresholds (exact sweep, no binning — per-run cell counts are small).
+    Each point: auto-accept every field with conf >= threshold."""
+    out: dict[str, list[dict]] = {}
+    for pid, pairs in _conf_pairs(scores, results).items():
+        out[pid] = _sweep_points(pairs)
+    return out
+
+
+def _recommend_one(pairs: list[tuple[float, float, str]], target: float) -> dict:
+    """Lowest threshold whose precision >= target (lowest maximizes automation); if unreachable,
+    {'threshold': None, 'best': <highest-precision point>} so the honest answer is visible."""
+    if not pairs:
+        return {"threshold": None, "target": target, "best": None, "n": 0}
+    thresholds = sorted({c for c, _, _ in pairs})
+    points = _sweep_points(pairs)
+    best: "dict | None" = None
+    for t, point in zip(thresholds, points):
+        if best is None or point["precision"] > best["precision"]:
+            best = point
+        kept = [p for c, p, _ in pairs if c >= t]
+        prec = sum(kept) / len(kept)
+        if prec >= target:
+            lo, hi = bootstrap_ci(kept)
+            return {**point, "ci_low": lo, "ci_high": hi, "target": target}
+    return {"threshold": None, "target": target, "best": best, "n": len(pairs)}
+
+
+def recommend_threshold(
+    scores, results, target_precision: float = 0.99, min_n: int = 30
+) -> dict[str, dict]:
+    """Per pipeline: the confidence threshold to auto-accept at, targeting `target_precision`
+    among auto-accepted fields. Adds a per-field breakdown; fields with n < min_n are flagged
+    unreliable instead of recommended. Pipelines that emit no confidence -> {'n': 0}."""
+    by_pipe = _conf_pairs(scores, results)
+    pids = {r.pipeline_id for r in results} | {s.pipeline_id for s in scores}
+    out: dict[str, dict] = {}
+    for pid in sorted(pids):
+        pairs = by_pipe.get(pid)
+        if not pairs:
+            out[pid] = {"n": 0}
+            continue
+        rec = _recommend_one(pairs, target_precision)
+        by_field: dict[str, list[tuple[float, float, str]]] = defaultdict(list)
+        for c, p, f in pairs:
+            by_field[f].append((c, p, f))
+        per_field, warnings = [], []
+        for fname in sorted(by_field):
+            group = by_field[fname]
+            if len(group) < min_n:
+                per_field.append({"field": fname, "n": len(group), "unreliable": True})
+                warnings.append(f"{fname}: n={len(group)} < {min_n} — too few cells to recommend")
+            else:
+                per_field.append({"field": fname, **_recommend_one(group, target_precision)})
+        rec["per_field"] = per_field
+        rec["warnings"] = warnings
+        out[pid] = rec
+    return out
+
+
 def extras_rate(results, key: str) -> "float | None":
     """Fraction of a pipeline's results whose extras[key] is truthy (e.g. 'escalated'). None if the
     flag was never recorded."""

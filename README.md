@@ -115,9 +115,15 @@ The score is the model's **own estimate**, a heuristic — not ground truth. Cal
 trusting the gate: `ezpz analyze <run_id>` reports the escalation rate and accuracy-at-automation,
 so you can pick a `threshold` that matches the accuracy you need.
 
+**Automation threshold recommender:** Pass `--target-precision` to find a confidence threshold that
+routes uncertain predictions to human review while preserving target precision. The recommendation
+table shows per-pipeline automation rate (% auto-accepted), precision CI, and marks low-n fields
+(few ground-truth samples) as unreliable. Auto-accept predictions above the threshold; send the rest
+to a human reviewer or escalate to a stronger model.
+
 ```
-ezpz run     examples/experiments/earnings_cascade.yaml   # haiku-only vs sonnet-only vs haiku→sonnet cascade
-ezpz analyze <run_id>                                      # escalation rate + confidence calibration
+ezpz run     examples/experiments/earnings_cascade.yaml       # haiku-only vs sonnet-only vs haiku→sonnet cascade
+ezpz analyze <run_id> --target-precision 0.99                 # threshold recommendation for 99% precision
 ```
 
 ## Google Drive sync

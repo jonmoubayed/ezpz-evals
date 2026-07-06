@@ -36,6 +36,7 @@ QA/RAG later) and comparing tools/models on the same cohort.
 - Validate before spending money: `ezpz validate <experiment.yaml>`
 - Run: `ezpz run examples/experiments/extend_vs_gemini_vs_llamaindex.yaml --budget-usd 5`
 - Re-score a cached run (free): `ezpz score <run_id>`  ·  Compare: `ezpz compare <a> <b>`  ·  View: `ezpz view`
+- Analyze runs: `ezpz analyze <run_id>`  ·  threshold rec: `ezpz analyze <run> --target-precision 0.99`
 - Triage a finished run: `ezpz triage <run_id>`
 - Drive sync: `ezpz drive pull/push/status` (extra: `.[gdrive]`, env `EZPZ_GDRIVE_CREDENTIALS`)
 - Share datasets (encrypted): `ezpz data push <name>@<ver>` · `ezpz data pull <name>@<ver>` · `ezpz data list`
