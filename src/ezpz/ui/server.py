@@ -104,6 +104,13 @@ def api_route(store: SqliteStore, path: str, query: dict[str, str]) -> tuple[int
             return 400, {"error": "sample/cap must be numeric"}
         return 200, {"run": run_id, **D.estimate(store, run_id, sample, cap)}
 
+    if path == "/api/thresholds":
+        try:
+            target = float(query.get("target", "0.99"))
+        except ValueError:
+            return 400, {"error": "target must be numeric"}
+        return 200, {"run": run_id, **D.thresholds(store, run_id, target)}
+
     # ---- climb GET endpoints ----
 
     if path == "/api/climb/triage":

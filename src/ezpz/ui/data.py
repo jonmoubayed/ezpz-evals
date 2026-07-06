@@ -18,6 +18,8 @@ from ezpz.engine.aggregate import (
     extras_rate,
     paired_compare,
     pipeline_summary,
+    recommend_threshold,
+    threshold_sweep,
 )
 from ezpz.store.sqlite import SqliteStore
 
@@ -609,3 +611,22 @@ def estimate(store: SqliteStore, run_id: str, sample: int, cap: float) -> dict:
         "rows": rows, "total": round(total, 2), "over": over, "cap": cap,
         "command": command, "dataset": run.dataset_ref, "task": run.task_ref,
     }
+
+
+def thresholds(store: SqliteStore, run_id: str, target: float = 0.99) -> dict:
+    """Automation-threshold view-model: per pipeline, the recommendation + full sweep curve."""
+    run = store.load_run(run_id)
+    scores = store.load_scores(run_id)
+    results = store.load_results(run_id)
+    recs = recommend_threshold(scores, results, target_precision=target)
+    sweeps = threshold_sweep(scores, results)
+    pipelines = []
+    for pc in run.pipelines:
+        pid = pc.config_hash
+        pipelines.append({
+            "pipeline": _label(pc),
+            "adapter": pc.adapter,
+            "rec": recs.get(pid, {"n": 0}),
+            "sweep": sweeps.get(pid, []),
+        })
+    return {"target": target, "pipelines": pipelines}
