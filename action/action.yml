@@ -1,0 +1,99 @@
+name: "ezpz eval gate"
+description: "Run an ezpz experiment on this PR and gate on regression vs a committed baseline"
+inputs:
+  experiment:
+    description: "path to the experiment YAML"
+    required: true
+  budget-usd:
+    description: "hard spend cap for the run (refuses over budget)"
+    required: true
+  baseline:
+    description: "committed baseline export path"
+    default: "evals/baseline.json"
+  fail-under:
+    description: "absolute accuracy floor (0..1)"
+    default: ""
+  max-regression:
+    description: "max accuracy drop vs baseline, outside noise (0..1)"
+    default: ""
+  extras:
+    description: "comma-separated ezpz extras to install (e.g. anthropic,gemini)"
+    default: ""
+  comment:
+    description: "post/refresh a sticky PR comment with the report"
+    default: "true"
+  github-token:
+    description: "token used to post the PR comment"
+    default: ${{ github.token }}
+  python-version:
+    default: "3.12"
+outputs:
+  verdict:
+    description: "pass | fail | no-verdict"
+    value: ${{ steps.gate.outputs.verdict }}
+  report-path:
+    description: "path to the markdown report"
+    value: ${{ steps.gate.outputs.report }}
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: ${{ inputs.python-version }}
+        cache: pip
+    - name: Install ezpz-evals (pinned to this action's ref)
+      shell: bash
+      run: |
+        set -euo pipefail
+        EXTRAS="${{ inputs.extras }}"
+        if grep -q 'name = "ezpz-evals"' pyproject.toml 2>/dev/null; then
+          # The checkout IS the ezpz-evals repo (e.g. uses: ./action from this repo's own
+          # PRs, or the self-test workflow) — install the checked-out PR code, not a
+          # published ref, so we test what's actually being changed.
+          pip install -e ".${EXTRAS:+[$EXTRAS]}"
+        else
+          pip install "ezpz-evals${EXTRAS:+[$EXTRAS]} @ git+https://github.com/${GITHUB_ACTION_REPOSITORY:-jonmoubayed/ezpz-evals}@${GITHUB_ACTION_REF:-main}"
+        fi
+    - name: Run gate
+      id: gate
+      shell: bash
+      run: |
+        REPORT="$RUNNER_TEMP/ezpz-gate.md"
+        ARGS=(gate "${{ inputs.experiment }}" --baseline "${{ inputs.baseline }}"
+              --budget-usd "${{ inputs.budget-usd }}" --md-out "$REPORT" --json)
+        [ -n "${{ inputs.fail-under }}" ] && ARGS+=(--fail-under "${{ inputs.fail-under }}")
+        [ -n "${{ inputs.max-regression }}" ] && ARGS+=(--max-regression "${{ inputs.max-regression }}")
+        set +e
+        ezpz "${ARGS[@]}" > "$RUNNER_TEMP/ezpz-verdict.json"
+        CODE=$?
+        set -e
+        cat "$RUNNER_TEMP/ezpz-verdict.json"
+        echo "report=$REPORT" >> "$GITHUB_OUTPUT"
+        case "$CODE" in
+          0) echo "verdict=pass" >> "$GITHUB_OUTPUT" ;;
+          2) echo "verdict=fail" >> "$GITHUB_OUTPUT" ;;
+          *) echo "verdict=no-verdict" >> "$GITHUB_OUTPUT" ;;
+        esac
+        echo "code=$CODE" >> "$GITHUB_OUTPUT"
+    - name: Sticky PR comment
+      if: inputs.comment == 'true' && github.event_name == 'pull_request'
+      shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+      run: |
+        # Best-effort: a comment failure must never flip the gate verdict.
+        set +e
+        MARKER="<!-- ezpz-gate:${{ inputs.experiment }} -->"
+        PR=${{ github.event.pull_request.number }}
+        BODY="$(printf '%s\n' "$MARKER"; cat "${{ steps.gate.outputs.report }}")"
+        EXISTING=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" --paginate \
+          --jq ".[] | select(.body | startswith(\"$MARKER\")) | .id" | head -1)
+        if [ -n "$EXISTING" ]; then
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$EXISTING" -f body="$BODY"
+        else
+          gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -f body="$BODY"
+        fi
+        exit 0
+    - name: Enforce gate
+      shell: bash
+      run: exit "${{ steps.gate.outputs.code }}"
