@@ -1,0 +1,37 @@
+name: action-selftest
+on:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  selftest:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Gate (report-only — no baseline committed)
+        id: first
+        uses: ./action
+        with:
+          experiment: examples/experiments/fake_smoke.yaml
+          budget-usd: "0.01"
+          comment: "false"
+      - name: Assert report-only pass
+        run: |
+          test "${{ steps.first.outputs.verdict }}" = "pass"
+          grep -q "report-only" "${{ steps.first.outputs.report-path }}"
+      - name: Promote baseline from the first run
+        run: |
+          RUN_ID=$(sqlite3 .ezpz/ezpz.sqlite 'SELECT run_id FROM runs ORDER BY started_at DESC LIMIT 1;')
+          ezpz baseline promote "$RUN_ID" --out /tmp/baseline.json
+      - name: Gate vs own baseline (delta 0 -> pass)
+        id: second
+        uses: ./action
+        with:
+          experiment: examples/experiments/fake_smoke.yaml
+          budget-usd: "0.01"
+          baseline: /tmp/baseline.json
+          max-regression: "0.05"
+          comment: "false"
+      - name: Assert gate mode pass
+        run: |
+          test "${{ steps.second.outputs.verdict }}" = "pass"
+          ! grep -q "report-only" "${{ steps.second.outputs.report-path }}"

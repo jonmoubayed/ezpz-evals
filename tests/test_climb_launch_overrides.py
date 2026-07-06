@@ -370,8 +370,14 @@ def test_pipeline_prompt_apply_changes_only_target_pipeline(tmp_path):
     new_hash = new_run.pipelines[0].config_hash
     assert new_hash != target_pc.config_hash  # new hash due to config_patch
 
-    # Proposal status now "applied"
-    updated = get_proposal(store, p.proposal_id)
+    # Proposal status now "applied" (on_complete lands just after the run flips to
+    # complete, so poll rather than assert immediately — matches the other apply tests).
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        updated = get_proposal(store, p.proposal_id)
+        if updated.status == "applied":
+            break
+        time.sleep(0.1)
     assert updated.status == "applied"
     assert updated.result.get("new_run_id") == result["new_run_id"]
 

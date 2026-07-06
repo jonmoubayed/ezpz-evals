@@ -306,22 +306,21 @@ def export(
         print(text)
 
 
-@app.command()
-def run(
+class _BudgetExceeded(Exception):
+    def __init__(self, estimate_usd: float, budget_usd: float):
+        self.estimate_usd, self.budget_usd = estimate_usd, budget_usd
+        super().__init__(f"estimate ${estimate_usd:.4f} exceeds budget ${budget_usd:.2f}")
+
+
+def _execute_experiment(
     experiment: str,
-    budget_usd: float = typer.Option(
-        None, help="hard cap; refuse if estimate exceeds, stop-early if actuals do"
-    ),
-    sample: int = typer.Option(None, help="run on N docs for fast iteration"),
-    force_refresh: bool = typer.Option(False, help="bypass extraction cache"),
-    json_out: bool = typer.Option(
-        False, "--json", help="machine-readable summary to stdout (for CI)"
-    ),
-    fail_under: float = typer.Option(
-        None, help="exit 2 if any pipeline's accuracy < this (CI gate)"
-    ),
+    budget_usd: "float | None",
+    sample: "int | None",
+    force_refresh: bool,
+    quiet: bool,
 ):
-    """Execute an experiment config (dataset x pipelines x task x scorers)."""
+    """Load config, estimate, refuse over budget (raise _BudgetExceeded), execute, summarize.
+    Shared by `run`, `gate`, and `bootstrap`. Returns (run_obj, scores, results, summary, store)."""
     exp = ExperimentConfig.load_yaml(experiment)
     import_modules(
         exp.plugins
@@ -357,17 +356,13 @@ def run(
 
     # Pre-run estimate + budget refusal (don't start a run we can't afford).
     est = estimate_cost(run_obj, dataset, cache, task.schema_hash())
-    if not json_out:
+    if not quiet:
         rprint(
             f"estimate: [bold]${est['estimate_usd']:.4f}[/bold] "
             f"({est['uncached_cells']} uncached, {est['cached_cells']} cached cells)"
         )
     if options.budget_usd is not None and est["estimate_usd"] > options.budget_usd:
-        rprint(
-            f"[red]refusing to run:[/red] estimate ${est['estimate_usd']:.4f} "
-            f"exceeds budget ${options.budget_usd:.2f}"
-        )
-        raise typer.Exit(1)
+        raise _BudgetExceeded(est["estimate_usd"], options.budget_usd)
 
     Executor(store, cache, options.budget_usd).run(
         run_obj, dataset, task, pipelines, exp.scorers
@@ -377,6 +372,36 @@ def run(
     scores = store.load_scores(run_obj.run_id)
     results = store.load_results(run_obj.run_id)
     summary = pipeline_summary(scores, results)
+    return run_loaded, scores, results, summary, store
+
+
+@app.command()
+def run(
+    experiment: str,
+    budget_usd: float = typer.Option(
+        None, help="hard cap; refuse if estimate exceeds, stop-early if actuals do"
+    ),
+    sample: int = typer.Option(None, help="run on N docs for fast iteration"),
+    force_refresh: bool = typer.Option(False, help="bypass extraction cache"),
+    json_out: bool = typer.Option(
+        False, "--json", help="machine-readable summary to stdout (for CI)"
+    ),
+    fail_under: float = typer.Option(
+        None, help="exit 2 if any pipeline's accuracy < this (CI gate)"
+    ),
+):
+    """Execute an experiment config (dataset x pipelines x task x scorers)."""
+    try:
+        run_loaded, scores, results, summary, store = _execute_experiment(
+            experiment, budget_usd, sample, force_refresh, quiet=json_out
+        )
+    except _BudgetExceeded as e:
+        rprint(
+            f"[red]refusing to run:[/red] estimate ${e.estimate_usd:.4f} "
+            f"exceeds budget ${e.budget_usd:.2f}"
+        )
+        raise typer.Exit(1)
+
     if json_out:
         errored = [
             {
@@ -390,14 +415,14 @@ def run(
         ]
         print(
             json.dumps(
-                {"run_id": run_obj.run_id, "summary": summary, "errors": errored},
+                {"run_id": run_loaded.run_id, "summary": summary, "errors": errored},
                 default=str,
             )
         )
     else:
         _print_matrix(run_loaded, scores, results)
         _print_errors(run_loaded, results, store)
-        rprint(f"[green]run_id:[/green] {run_obj.run_id}")
+        rprint(f"[green]run_id:[/green] {run_loaded.run_id}")
 
     if fail_under is not None:
         low = [pid for pid, s in summary.items() if s.get("accuracy", 0.0) < fail_under]
@@ -407,6 +432,81 @@ def run(
                     f"[red]CI gate failed:[/red] {len(low)} pipeline(s) below {fail_under:.0%}"
                 )
             raise typer.Exit(2)
+
+
+baseline_app = typer.Typer(help="manage committed baseline exports for CI gating")
+app.add_typer(baseline_app, name="baseline")
+
+
+@baseline_app.command()
+def promote(run_id: str, out: str = typer.Option("evals/baseline.json", help="baseline file path")):
+    """Export a run as the committed CI baseline (deliberate, reviewable update)."""
+    store, _ = _store_and_cache()
+    payload = store.export(run_id)
+    p = Path(out)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps(payload, indent=2) + "\n")
+    rprint(f"[green]baseline written[/green] {out} (run {run_id})")
+
+
+@app.command()
+def gate(
+    experiment: str,
+    baseline: str = typer.Option("evals/baseline.json", help="committed baseline export"),
+    budget_usd: float = typer.Option(None, help="hard cap; refuse (exit 3) if estimate exceeds"),
+    fail_under: float = typer.Option(None, help="exit 2 if any pipeline accuracy < this"),
+    max_regression: float = typer.Option(
+        None, help="exit 2 if accuracy drops more than this vs baseline (outside noise)"
+    ),
+    md_out: str = typer.Option(None, help="write the markdown report here"),
+    json_out: bool = typer.Option(False, "--json", help="JSON verdict to stdout"),
+    sample: int = typer.Option(None, help="run on N docs"),
+):
+    """Run an experiment and gate on regression vs a committed baseline (CI entry point).
+    Exit codes: 0 pass/report-only · 2 gate failed · 3 no verdict (budget refusal or bad baseline)."""
+    from ezpz.cli.gate_md import format_gate_report
+    from ezpz.engine.gate import gate_verdict
+    from ezpz.store.sqlite import load_export
+
+    try:
+        run_obj, scores, results, summary, store = _execute_experiment(
+            experiment, budget_usd, sample, force_refresh=False, quiet=True
+        )
+    except _BudgetExceeded as e:
+        payload = {"no_verdict": "budget", "estimate_usd": e.estimate_usd,
+                   "budget_usd": e.budget_usd}
+        print(json.dumps(payload)) if json_out else rprint(f"[red]{e}[/red]")
+        raise typer.Exit(3)
+
+    baseline_scores: list = []
+    baseline_run_id = None
+    if Path(baseline).exists():
+        try:
+            loaded = load_export(baseline)
+        except (ValueError, json.JSONDecodeError) as exc:
+            if json_out:
+                print(json.dumps(
+                    {"no_verdict": "bad_baseline", "baseline": baseline, "error": str(exc)}
+                ))
+            else:
+                rprint(f"[red]bad baseline file:[/red] {baseline} — {exc}")
+            raise typer.Exit(3)
+        baseline_scores = loaded["scores"]
+        baseline_run_id = loaded["run"].run_id
+    verdict = gate_verdict(summary, scores, baseline_scores, fail_under, max_regression)
+
+    labels = {pc.config_hash: (pc.config.get("label") or pc.adapter) for pc in run_obj.pipelines}
+    cost = sum(s.get("cost_usd", 0.0) for s in summary.values())
+    report = format_gate_report(verdict, labels, run_obj.run_id, baseline_run_id, cost)
+    if md_out:
+        Path(md_out).write_text(report)
+    if json_out:
+        print(json.dumps({"run_id": run_obj.run_id, "baseline_run_id": baseline_run_id,
+                          **verdict}))
+    else:
+        rprint(report)
+    if not verdict["pass"]:
+        raise typer.Exit(2)
 
 
 @app.command()
