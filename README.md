@@ -1,4 +1,4 @@
-# ezpz evals
+# ezpz-evals
 
 [![CI](https://github.com/jonmoubayed/ezpz-evals/actions/workflows/ci.yml/badge.svg)](https://github.com/jonmoubayed/ezpz-evals/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -41,7 +41,7 @@ before scoring so `"Jan 3 2024"` and `"2024-01-03"` compare equal across every t
 ## Install (adapter deps are optional extras — install per tool)
 
 ```
-pip install -e .                  # core only
+pip install -e .                  # Core library for developers
 pip install -e ".[gemini]"        # + Gemini adapter
 pip install -e ".[anthropic]"     # + Anthropic (Claude) adapter
 pip install -e ".[openai]"        # + OpenAI adapter (also powers `openai_compatible`, see below)
@@ -53,7 +53,7 @@ pip install -e ".[dev]"           # dev tooling (the `ezpz view` viewer needs no
 ## Quickstart
 
 ```
-# fully local — no API keys (uses the deterministic `fake` adapter):
+# Keyless testing with deterministic fake adapter
 ezpz validate examples/experiments/fake_invoice_smoke.yaml
 ezpz run      examples/experiments/fake_invoice_smoke.yaml
 ezpz score    <run_id>                      # re-score cached extractions (fast, free)
@@ -272,7 +272,7 @@ Publishing) for project `ezpz-evals`, owner `jonmoubayed`, repo `ezpz-evals`, wo
 
 ## License
 
-[MIT](LICENSE) © 2026 Jon Moubayed.
+[MIT License](LICENSE) © 2026 Jon Moubayed.
 
 The bundled example datasets under `examples/datasets/` are synthetic and authored for this repo —
 no third-party documents are redistributed. Bring your own documents for real evaluations.
